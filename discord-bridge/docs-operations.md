@@ -17,8 +17,9 @@ the final fallback if the host itself exits nonzero.
 Opening another launcher replaces only the prior launcher. If the fixed endpoint
 already responds, the launcher observes the running Desktop/app-server/Bridge
 without stopping it. The explicit **全部再起動** action force-stops and starts the
-suite; **AppServer＋Desktop 起動** starts that pair, and individual component stop
-actions remain available. No action selects a saved runtime owner.
+suite; **AppServer＋Desktop 起動** starts that pair, **Bridge 再起動** uses the
+bounded Bridge-only restart path, and individual component stop actions remain
+available. No action selects a saved runtime owner.
 
 Use the Start menu folder **Codex Remote** for manual start, status, or graceful
 stop. The bridge prevents duplicate instances with `data\bridge.lock`.

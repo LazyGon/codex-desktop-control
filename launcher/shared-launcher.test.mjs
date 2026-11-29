@@ -340,7 +340,7 @@ test('progress window keeps start, complete restart, and individual stop actions
   const result = JSON.parse(execFileSync(harness, [windowsPowerShell(), path.join(launcher, 'Start-CodexShared.ps1'), launcher, 'fail'], { encoding: 'utf8', timeout: 25000 }));
   assert.equal(result.result, 1);
   assert.equal(result.columns, 2);
-  for (const label of ['AppServer＋Desktop 起動', '全部再起動', 'AppServer 強制終了', 'Desktop 強制終了', 'Bridge 強制終了']) {
+  for (const label of ['AppServer＋Desktop 起動', 'Bridge 再起動', '全部再起動', 'AppServer 強制終了', 'Desktop 強制終了', 'Bridge 強制終了']) {
     assert.ok(result.buttons.includes(label), `Missing button: ${label}`);
   }
   assert.equal(result.buttons.some(label => /再試行/.test(label)), false);

@@ -147,7 +147,14 @@ internal sealed class SharedLaunchProgressForm : Form
                 StartOperation("All");
         };
         Controls.Add(startAll);
-        var restartAll = new Button { Text = "全部再起動", Location = new Point(210, 226), Size = new Size(110, 26) };
+        var restartBridge = new Button { Text = "Bridge 再起動", Location = new Point(210, 226), Size = new Size(120, 26) };
+        restartBridge.Click += delegate
+        {
+            if ((launcherProcess == null || launcherProcess.HasExited) && componentStop == null)
+                StartOperation("Bridge");
+        };
+        Controls.Add(restartBridge);
+        var restartAll = new Button { Text = "全部再起動", Location = new Point(340, 226), Size = new Size(110, 26) };
         restartAll.Click += delegate
         {
             if ((launcherProcess == null || launcherProcess.HasExited) && componentStop == null)
@@ -199,7 +206,7 @@ internal sealed class SharedLaunchProgressForm : Form
             progressPath = Path.Combine(progressDirectory, "startup-" + Guid.NewGuid().ToString("N") + ".json");
             startInfo.Arguments = baseArguments + (forceClean ? " -ForceCleanStart -LauncherUiProcessId " +
                 Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) : String.Empty) +
-                " -RetryStep All -ProgressPath \"" + progressPath + "\"";
+                " -RetryStep " + step + " -ProgressPath \"" + progressPath + "\"";
             detailBox.Visible = false;
             detailBox.Text = String.Empty;
             ClientSize = new Size(620, 330);
