@@ -266,7 +266,7 @@ function startupFixture(directory, mode) {
   const launcher = path.join(directory, 'launcher');
   fs.mkdirSync(launcher, { recursive: true });
   fs.writeFileSync(path.join(launcher, 'Start-CodexShared.ps1'), [
-    'param([switch]$NoDialogs,[switch]$InteractiveWorker,[string]$RetryStep,[string]$ProgressPath)',
+    'param([switch]$NoDialogs,[switch]$InteractiveWorker,[switch]$ForceCleanStart,[int]$LauncherUiProcessId,[string]$RetryStep,[string]$ProgressPath)',
     `$mode = '${mode}'`,
     '$requestPath = Join-Path $PSScriptRoot "requests.txt"',
     'Add-Content -LiteralPath $requestPath -Value $RetryStep',
@@ -299,26 +299,19 @@ function compileUiHarness(directory) {
     '  var form = new SharedLaunchProgressForm(args[2], info);',
     '  var timer = new Timer { Interval=100 };',
     '  var watch = Stopwatch.StartNew();',
-    '  bool retried=false, requestedClose=false, stopped=false;',
+    '  bool requestedClose=false;',
     '  string initialElapsed=null;',
     '  string initialDesktopStatus=null;',
     '  var grid = form.Controls.OfType<DataGridView>().Single();',
     '  form.FormClosed += delegate {',
-    '   Console.Write(new JavaScriptSerializer().Serialize(new { result=form.ResultCode, initial=initialDesktopStatus, rows=grid.Rows.Cast<DataGridViewRow>().Select(r=>Convert.ToString(r.Cells[1].Value)).ToArray(), details=form.Controls.OfType<TextBox>().Single().Text, enabled=grid.Enabled, initialElapsed=initialElapsed, finalElapsed=Convert.ToString(grid.Rows[3].Cells[1].Value), autoClosed=!requestedClose, closedAfter=watch.ElapsedMilliseconds }));',
+    '   Console.Write(new JavaScriptSerializer().Serialize(new { result=form.ResultCode, initial=initialDesktopStatus, rows=grid.Rows.Cast<DataGridViewRow>().Select(r=>Convert.ToString(r.Cells[1].Value)).ToArray(), columns=grid.Columns.Count, buttons=form.Controls.OfType<Button>().Select(b=>b.Text).ToArray(), details=form.Controls.OfType<TextBox>().Single().Text, enabled=grid.Enabled, initialElapsed=initialElapsed, finalElapsed=Convert.ToString(grid.Rows[3].Cells[1].Value), autoClosed=!requestedClose, closedAfter=watch.ElapsedMilliseconds }));',
     '  };',
     '  timer.Tick += delegate {',
     '   if (args[3]=="cancel" && watch.ElapsedMilliseconds>1000 && !requestedClose) { requestedClose=true; form.Close(); return; }',
     '   var status=Convert.ToString(grid.Rows[1].Cells[1].Value);',
-    '   if(args[3]=="stop" && grid.Enabled && status=="running (skipped)" && !stopped) { stopped=true; form.Controls.OfType<Button>().Single(b=>b.Text=="Desktop 強制終了").PerformClick(); }',
-    '   if(args[3]=="stop" && System.IO.File.Exists(System.IO.Path.Combine(args[2],"stop-received.json")) && grid.Enabled) { requestedClose=true; form.Close(); return; }',
     '   if (args[3]=="hold-close" && grid.Enabled && status=="running (skipped)" && watch.ElapsedMilliseconds>1500 && !requestedClose) { requestedClose=true; form.Close(); return; }',
     '   if (args[3]=="skip" && grid.Enabled && status=="running (skipped)" && watch.ElapsedMilliseconds>3500 && !requestedClose) { requestedClose=true; form.Close(); return; }',
     '   if ((status=="失敗" || status=="running (skipped)") && watch.ElapsedMilliseconds>1500 && initialElapsed==null) { initialElapsed=Convert.ToString(grid.Rows[3].Cells[1].Value); }',
-    '   if (args[3]=="retry" && grid.Enabled && status=="失敗" && watch.ElapsedMilliseconds>1500 && !retried) {',
-    '    initialDesktopStatus=Convert.ToString(grid.Rows[1].Cells[1].Value);',
-    '    grid.Rows[1].Cells[2].AccessibilityObject.DoDefaultAction();',
-    '    retried=true;',
-    '   }',
     '   if ((args[3]=="monitor" && watch.ElapsedMilliseconds>1500) || (watch.ElapsedMilliseconds>(args[3]=="fail" ? 3500 : 18000) && (args[3]!="fail" || grid.Enabled))) {',
     '    requestedClose=true; timer.Stop(); form.Close();',
     '   }',
@@ -333,20 +326,21 @@ function compileUiHarness(directory) {
   return executable;
 }
 
-test('progress window records a failed step, displays its error, and retries only on an explicit row action', context => {
+test('progress window offers one complete restart action and no per-component retry', context => {
   if (process.platform !== 'win32') { context.skip('Windows-only UI.'); return; }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-progress-retry-'));
   context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const launcher = startupFixture(directory, 'fail');
   const harness = compileUiHarness(directory);
-  const result = JSON.parse(execFileSync(harness, [windowsPowerShell(), path.join(launcher, 'Start-CodexShared.ps1'), launcher, 'retry'], { encoding: 'utf8', timeout: 25000 }));
-  assert.equal(result.initial, '失敗');
-  assert.equal(result.result, 0);
-  assert.equal(result.rows[1], 'running (skipped)');
+  const result = JSON.parse(execFileSync(harness, [windowsPowerShell(), path.join(launcher, 'Start-CodexShared.ps1'), launcher, 'fail'], { encoding: 'utf8', timeout: 25000 }));
+  assert.equal(result.result, 1);
+  assert.equal(result.columns, 2);
+  assert.ok(result.buttons.includes('全て強制停止して起動'));
+  assert.equal(result.buttons.some(label => /再試行|強制終了/.test(label)), false);
   assert.match(result.details, /fixture connection failure/);
   assert.equal(result.enabled, true);
   assert.equal(result.autoClosed, false);
-  assert.deepEqual(fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim().split(/\r?\n/), ['All', 'Desktop']);
+  assert.deepEqual(fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim().split(/\r?\n/), ['All']);
 });
 
 test('an already-open unverified Desktop is shown as skipped rather than startup failure', context => {
@@ -431,28 +425,7 @@ test('dependency failure publishes the actual error before a runtime can start',
   assert.match(receipt.detail, /Codex runtime cache helper was not found/);
 });
 
-test('the explicit Desktop force button dispatches exactly its selected component once', context => {
-  if (process.platform !== 'win32') { context.skip('Windows-only UI.'); return; }
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-launcher-component-button-'));
-  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-  const launcher = startupFixture(directory, 'skip');
-  fs.writeFileSync(path.join(launcher, 'Stop-CodexComponent.ps1'), `
-param([string]$Component,[guid]$OperationId,[string]$ResultPath,[switch]$Force)
-$receipt=@{phase='completed';component=$Component;operationId=$OperationId.ToString();force=[bool]$Force}
-[IO.File]::WriteAllText($ResultPath,($receipt|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
-[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'stop-received.json'),($receipt|ConvertTo-Json),[Text.UTF8Encoding]::new($false))
-`);
-  const harness = compileUiHarness(directory);
-  execFileSync(harness, [windowsPowerShell(), path.join(launcher, 'Start-CodexShared.ps1'), launcher, 'stop'], { encoding: 'utf8', timeout: 25000 });
-  const receipt = JSON.parse(fs.readFileSync(path.join(launcher, 'stop-received.json'), 'utf8'));
-  assert.equal(receipt.component, 'Desktop');
-  assert.equal(receipt.force, true);
-  assert.match(receipt.operationId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
-  assert.deepEqual(fs.readdirSync(path.join(launcher, 'state')).filter(name => name.startsWith('component-stop-')), [`component-stop-${receipt.operationId}.json`]);
-  assert.equal(fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim(), 'All');
-});
-
-test('opening the launcher for an existing healthy server only observes it without another startup worker', async context => {
+test('opening the launcher ignores old runtime state and starts one complete restart worker', async context => {
   if (process.platform !== 'win32') { context.skip('Windows-only UI.'); return; }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-launcher-monitor-'));
   const launcher = startupFixture(directory, 'fail');
@@ -476,40 +449,16 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(process.argv[2],JSON.stringify(
   }));
   const harness = compileUiHarness(directory);
   const result = JSON.parse(execFileSync(harness, [windowsPowerShell(), path.join(launcher, 'Start-CodexShared.ps1'), launcher, 'monitor'], { encoding: 'utf8', timeout: 15000 }));
-  assert.equal(result.rows[0], '起動済み');
-  assert.equal(result.rows[1], '未起動');
   assert.equal(result.result, 0);
-  assert.equal(fs.existsSync(path.join(launcher, 'requests.txt')), false);
+  assert.deepEqual(fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim().split(/\r?\n/), ['All']);
 });
 
-test('a second launcher focuses the existing hidden window and starts no additional worker', async context => {
+test('a second launcher terminates the old launcher and starts exactly one new worker', async context => {
   if (process.platform !== 'win32') { context.skip('Windows-only UI.'); return; }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-progress-single-'));
   const launcher = startupFixture(directory, 'fail');
   const executable = path.join(launcher, 'CodexSharedLauncher.exe');
   compile(compilerPath(), executable, [sourcePath], null, 'winexe');
-  const visibilitySource = path.join(directory, 'Visibility.cs');
-  const visibilityExe = path.join(directory, 'Visibility.exe');
-  fs.writeFileSync(visibilitySource, `
-using System;
-using System.Runtime.InteropServices;
-internal static class Visibility {
- delegate bool Visit(IntPtr window, IntPtr value);
- [DllImport("user32.dll")] static extern bool EnumWindows(Visit visit, IntPtr value);
- [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int pid);
- [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
- [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
- static void Main(string[] args) {
-  bool visible=false;
-  EnumWindows(delegate(IntPtr window, IntPtr value) {
-   int pid; GetWindowThreadProcessId(window, out pid);
-   if(pid==int.Parse(args[0])) { if(args[1]=="hide") ShowWindow(window,0); visible|=IsWindowVisible(window); }
-   return true;
-  },IntPtr.Zero);
-  Console.Write(visible);
- }
-}`);
-  compile(compilerPath(), visibilityExe, [visibilitySource], 'Visibility');
   const first = spawn(executable, [], { stdio: 'ignore' });
   const finished = new Promise(resolve => first.once('exit', resolve));
   context.after(async () => {
@@ -521,16 +470,16 @@ internal static class Visibility {
     fs.rmSync(directory, { recursive: true, force: true });
   });
   await waitForFile(path.join(launcher, 'requests.txt'), 10000);
-  execFileSync(visibilityExe, [String(first.pid), 'hide']);
-  assert.equal(execFileSync(visibilityExe, [String(first.pid), 'read'], { encoding: 'utf8' }), 'False');
-  const second = spawnSync(executable, [], { encoding: 'utf8', timeout: 10000 });
+  const second = spawnSync(executable, ['--no-dialogs'], { encoding: 'utf8', timeout: 10000 });
   assert.equal(second.status, 0, second.stderr);
-  const showDeadline = Date.now() + 10000;
-  let shown = false;
-  while (Date.now() < showDeadline && !shown) {
-    shown = execFileSync(visibilityExe, [String(first.pid), 'read'], { encoding: 'utf8' }) === 'True';
-    if (!shown) await new Promise(resolve => setTimeout(resolve, 50));
+  await finished;
+  await waitForFile(path.join(launcher, 'requests.txt'), 10000);
+  const deadline = Date.now() + 10000;
+  let requests = [];
+  while (Date.now() < deadline) {
+    requests = fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim().split(/\r?\n/);
+    if (requests.length >= 2) break;
+    await new Promise(resolve => setTimeout(resolve, 50));
   }
-  assert.equal(shown, true, 'A hidden owner window must become visible without another worker.');
-  assert.deepEqual(fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim().split(/\r?\n/), ['All']);
+  assert.deepEqual(requests, ['All', 'All']);
 });

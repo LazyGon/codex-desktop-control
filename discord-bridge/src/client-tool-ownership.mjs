@@ -1,4 +1,4 @@
-import { readJsonIfPresent } from './util.mjs';
+import { execFileSync } from 'node:child_process';
 
 const READ_ONLY_CODEX_APP_TOOLS = new Set([
   'list_projects',
@@ -42,46 +42,37 @@ export function sharedServerAvailable(owner, generation = owner?.generation) {
 }
 
 export function inspectDesktopClientOwner({
-  launcherStatePath,
   appServerUrl,
-  isProcessAlive = processIsAlive,
+  inspectConnections = inspectDesktopConnections,
 }) {
-  let state;
-  try { state = readJsonIfPresent(launcherStatePath); }
-  catch { return { state: 'ambiguous', generation: null, reason: 'launcher-state-unavailable' }; }
-  if (!state) return { state: 'ambiguous', generation: null, reason: 'launcher-state-unavailable' };
-  if (!['desktop', 'server'].includes(state.mode)) {
-    return { state: 'ambiguous', generation: null, reason: 'launcher-mode-unverified' };
-  }
-
-  const stateEndpoint = normalizedEndpoint(state.websocketUrl);
   const activeEndpoint = normalizedEndpoint(appServerUrl);
-  if (!stateEndpoint || !activeEndpoint || stateEndpoint !== activeEndpoint) {
+  if (activeEndpoint !== 'ws://127.0.0.1:8798') {
     return { state: 'ambiguous', generation: null, reason: 'app-server-endpoint-mismatch' };
   }
-  const alive = (pid) => {
-    try { return isProcessAlive(pid); } catch { return null; }
-  };
-  if (!Number.isSafeInteger(state.serverProcessId) || state.serverProcessId <= 0
-    || alive(state.serverProcessId) !== true || typeof state.startedAt !== 'string'
-    || !Number.isFinite(Date.parse(state.startedAt))) {
-    return { state: 'ambiguous', generation: null, reason: 'app-server-generation-unverified' };
+  try {
+    const connected = inspectConnections();
+    return connected.length > 0
+      ? { state: 'present', generation: activeEndpoint, reason: 'desktop-connected' }
+      : { state: 'absent', generation: activeEndpoint, reason: 'desktop-not-connected' };
+  } catch {
+    return { state: 'ambiguous', generation: activeEndpoint, reason: 'desktop-connection-unavailable' };
   }
+}
 
-  const generation = [stateEndpoint, state.serverProcessId, state.startedAt].join('|');
-  if (!Array.isArray(state.desktopProcessIds)
-    || state.desktopProcessIds.some((pid) => !Number.isSafeInteger(pid) || pid <= 0)) {
-    return { state: 'ambiguous', generation, reason: 'desktop-process-list-unavailable' };
-  }
-  const desktopProcesses = state.desktopProcessIds.map(alive);
-  const desktopAlive = desktopProcesses.includes(true);
-  if (desktopAlive && state.mode === 'desktop' && state.desktopConnectionVerified === true) {
-    return { state: 'present', generation, reason: 'verified-desktop-process-alive' };
-  }
-  if (desktopProcesses.every((result) => result === false)) {
-    return { state: 'absent', generation, reason: 'no-desktop-process-alive' };
-  }
-  return { state: 'ambiguous', generation, reason: 'desktop-connection-unverified' };
+export function inspectDesktopConnections() {
+  if (process.platform !== 'win32') return [];
+  const script = [
+    "$apps=@(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue)",
+    "$ids=@($apps | ForEach-Object {[int]$_.Id})",
+    "$connected=@(Get-NetTCPConnection -State Established -RemotePort 8798 -ErrorAction SilentlyContinue | Where-Object {$ids -contains [int]$_.OwningProcess} | ForEach-Object {[int]$_.OwningProcess} | Sort-Object -Unique)",
+    '@($apps | Where-Object {$connected -contains [int]$_.Id} | ForEach-Object {[pscustomobject]@{pid=[int]$_.Id;startedAt=$_.StartTime.ToUniversalTime().ToString("o")}}) | ConvertTo-Json -Compress',
+  ].join(';');
+  const text = execFileSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', windowsHide: true,
+  }).trim();
+  if (!text) return [];
+  const value = JSON.parse(text.replace(/^\uFEFF/, ''));
+  return (Array.isArray(value) ? value : [value]).filter((entry) => Number.isSafeInteger(entry?.pid));
 }
 
 export function clientToolRequestKey(generation, requestId) {

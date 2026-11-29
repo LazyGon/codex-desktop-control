@@ -8,7 +8,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const bridgePath = fileURLToPath(import.meta.url);
 const launcherRoot = path.dirname(bridgePath);
-const defaultStatePath = path.join(launcherRoot, 'state', 'current.json');
 
 function requireNonEmptyString(value, name) {
   if (typeof value !== 'string' || value.trim() === '') {
@@ -361,11 +360,34 @@ function assertNamedPipeExists(pipePath) {
   }
 }
 
-export function resolveBridgeRuntime(statePath = defaultStatePath) {
+export function discoverLiveRuntime() {
+  const script = String.raw`
+$package = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction Stop | Sort-Object Version -Descending | Select-Object -First 1
+$listeners = @(Get-NetTCPConnection -State Listen -LocalAddress '127.0.0.1' -LocalPort 8798 -ErrorAction Stop)
+if ($listeners.Count -ne 1) { throw 'Expected exactly one loopback AppServer listener on port 8798.' }
+$server = Get-CimInstance Win32_Process -Filter "ProcessId=$([int]$listeners[0].OwningProcess)" -ErrorAction Stop
+$desktop = Join-Path $package.InstallLocation 'app\ChatGPT.exe'
+[ordered]@{
+  port = 8798
+  websocketUrl = 'ws://127.0.0.1:8798'
+  readyUrl = 'http://127.0.0.1:8798/readyz'
+  serverProcessId = [int]$server.ProcessId
+  desktopExecutable = $desktop
+  serverExecutable = [string]$server.ExecutablePath
+  serverSha256 = (Get-FileHash -LiteralPath $server.ExecutablePath -Algorithm SHA256).Hash
+  packageVersion = $package.Version.ToString()
+  packageFamilyName = [string]$package.PackageFamilyName
+  desktopConnectionVerified = $true
+} | ConvertTo-Json -Compress
+`;
+  return parseRuntimeState(JSON.stringify(runPowerShellJson(script)));
+}
+
+export function resolveBridgeRuntime() {
   if (process.platform !== 'win32') {
     throw new Error('The shared codex-app-tools bridge is Windows-only.');
   }
-  const state = parseRuntimeState(fs.readFileSync(statePath, 'utf8').replace(/^\uFEFF/, ''));
+  const state = discoverLiveRuntime();
   if (!fs.statSync(state.desktopExecutable, { throwIfNoEntry: false })?.isFile()) {
     throw new Error('The exact Desktop executable recorded in runtime state is missing.');
   }

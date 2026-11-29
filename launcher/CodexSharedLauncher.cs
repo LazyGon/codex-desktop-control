@@ -26,7 +26,7 @@ internal sealed class SharedRuntimeObservation
 
 internal sealed class SharedLaunchProgressForm : Form
 {
-    private readonly string statePath;
+    private readonly string progressDirectory;
     private readonly string bridgeRoot;
     private readonly string launcherRoot;
     private string progressPath;
@@ -47,21 +47,18 @@ internal sealed class SharedLaunchProgressForm : Form
     private DateTime? bridgeWaitStarted;
     private bool closingRequested;
     private bool wasReady;
-    private bool monitorExisting;
-    private Process componentStop;
-    private string componentStopResult;
-    private readonly List<Button> stopButtons = new List<Button>();
 
     public int ResultCode { get; private set; }
 
     public SharedLaunchProgressForm(string launcherRoot, ProcessStartInfo processStartInfo)
     {
         this.launcherRoot = launcherRoot;
-        statePath = Path.Combine(launcherRoot, "state", "current.json");
+        progressDirectory = Path.Combine(launcherRoot, "state");
         bridgeRoot = Path.Combine(Directory.GetParent(launcherRoot.TrimEnd(Path.DirectorySeparatorChar)).FullName, "discord-bridge");
         Directory.CreateDirectory(Path.Combine(launcherRoot, "state"));
         startInfo = processStartInfo;
-        baseArguments = startInfo.Arguments + " -InteractiveWorker";
+        baseArguments = startInfo.Arguments + " -InteractiveWorker -ForceCleanStart -LauncherUiProcessId " +
+            Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
         ResultCode = 0;
 
         Text = "Codex 共有起動状況";
@@ -99,18 +96,12 @@ internal sealed class SharedLaunchProgressForm : Form
         statusGrid.TabStop = false;
         statusGrid.Columns.Add("item", "項目");
         statusGrid.Columns.Add("status", "状態");
-        var retryColumn = new DataGridViewButtonColumn();
-        retryColumn.Name = "retry";
-        retryColumn.HeaderText = "操作";
-        statusGrid.Columns.Add(retryColumn);
-        statusGrid.Columns[0].FillWeight = 30;
-        statusGrid.Columns[1].FillWeight = 52;
-        statusGrid.Columns[2].FillWeight = 18;
-        statusGrid.Rows.Add("共有 App Server", "確認中…", "再試行");
-        statusGrid.Rows.Add("Desktop", "接続待ち…", "再試行");
-        statusGrid.Rows.Add("Discord Bridge", "確認中…", "再試行");
-        statusGrid.Rows.Add("経過時間", "0 秒", "");
-        statusGrid.CellContentClick += RetryStep;
+        statusGrid.Columns[0].FillWeight = 35;
+        statusGrid.Columns[1].FillWeight = 65;
+        statusGrid.Rows.Add("共有 App Server", "確認中…");
+        statusGrid.Rows.Add("Desktop", "接続待ち…");
+        statusGrid.Rows.Add("Discord Bridge", "確認中…");
+        statusGrid.Rows.Add("経過時間", "0 秒");
         Controls.Add(statusGrid);
 
         progressBar.Location = new Point(14, 195);
@@ -145,29 +136,19 @@ internal sealed class SharedLaunchProgressForm : Form
         detailBox.Visible = false;
         Controls.Add(detailBox);
 
-        var serverOnly = new Button { Text = "サーバーのみ起動", Location = new Point(14, 226), Size = new Size(150, 26) };
-        serverOnly.Click += delegate
+        var restartAll = new Button { Text = "全て強制停止して起動", Location = new Point(14, 226), Size = new Size(190, 26) };
+        restartAll.Click += delegate
         {
-            if ((launcherProcess == null || launcherProcess.HasExited) && componentStop == null)
-                StartOperation("Shared");
+            if (launcherProcess == null || launcherProcess.HasExited)
+                StartOperation("All");
         };
-        Controls.Add(serverOnly);
-        string[] components = { "Shared", "Desktop", "Bridge" };
-        string[] componentLabels = { "AppServer 強制終了", "Desktop 強制終了", "Bridge 強制終了" };
-        for (int index = 0; index < components.Length; index++)
-        {
-            string component = components[index];
-            var button = new Button { Text = componentLabels[index], Location = new Point(14 + index * 200, 263), Size = new Size(192, 26) };
-            button.Click += delegate { StopComponent(component); };
-            stopButtons.Add(button);
-            Controls.Add(button);
-        }
+        Controls.Add(restartAll);
         var note = new Label();
         note.AutoSize = false;
-        note.Location = new Point(14, 300);
+        note.Location = new Point(14, 263);
         note.Size = new Size(592, 20);
         note.ForeColor = SystemColors.GrayText;
-        note.Text = "強制終了すると、実行中の処理も終了します。";
+        note.Text = "既存Launcher・AppServer・Desktop・Discord Bridgeを全て強制停止してから起動します。";
         Controls.Add(note);
 
         timer.Interval = 500;
@@ -179,24 +160,7 @@ internal sealed class SharedLaunchProgressForm : Form
 
     private void BeginLaunch(object sender, EventArgs eventArgs)
     {
-        SharedRuntimeObservation existing = ReadObservation(statePath);
-        ReadBridgeObservation(bridgeRoot, existing);
-        if (existing.ServerReady || existing.DesktopAlive || existing.BridgeAlive || existing.SupervisorAlive)
-        {
-            monitorExisting = true;
-            timer.Start();
-            ObserveStartup(this, EventArgs.Empty);
-            return;
-        }
         StartOperation("All");
-    }
-
-    private void RetryStep(object sender, DataGridViewCellEventArgs eventArgs)
-    {
-        if (eventArgs.ColumnIndex != 2 || eventArgs.RowIndex < 0 || eventArgs.RowIndex > 2 ||
-            closingRequested || componentStop != null || (launcherProcess != null && !launcherProcess.HasExited))
-            return;
-        StartOperation(new[] { "Shared", "Desktop", "Bridge" }[eventArgs.RowIndex]);
     }
 
     private void StartOperation(string step)
@@ -204,13 +168,11 @@ internal sealed class SharedLaunchProgressForm : Form
         try
         {
             if (launcherProcess != null) launcherProcess.Dispose();
-            progressPath = Path.Combine(Path.GetDirectoryName(statePath), "startup-" + Guid.NewGuid().ToString("N") + ".json");
-            startInfo.Arguments = baseArguments + " -RetryStep " + step + " -ProgressPath \"" + progressPath + "\"";
-            if (step == "Shared") startInfo.Arguments += " -ServerOnly";
+            progressPath = Path.Combine(progressDirectory, "startup-" + Guid.NewGuid().ToString("N") + ".json");
+            startInfo.Arguments = baseArguments + " -RetryStep All -ProgressPath \"" + progressPath + "\"";
             detailBox.Visible = false;
             detailBox.Text = String.Empty;
             ClientSize = new Size(620, 330);
-            monitorExisting = false;
             summaryLabel.ForeColor = SystemColors.ControlText;
             summaryLabel.Text = "指定された起動操作を実行しています…";
             progressBar.Style = ProgressBarStyle.Marquee;
@@ -235,7 +197,6 @@ internal sealed class SharedLaunchProgressForm : Form
 
     private void ObserveStartup(object sender, EventArgs eventArgs)
     {
-        ObserveComponentStop();
         statusGrid.Enabled = launcherProcess == null || launcherProcess.HasExited;
         if (closingRequested)
         {
@@ -250,21 +211,11 @@ internal sealed class SharedLaunchProgressForm : Form
         statusGrid.Rows[3].Cells[1].Value =
             Math.Max(0, (int)elapsed.Elapsed.TotalSeconds).ToString(CultureInfo.InvariantCulture) + " 秒";
 
-        SharedRuntimeObservation observation = ReadObservation(statePath);
+        SharedRuntimeObservation observation = ReadObservation(null);
         ReadBridgeObservation(bridgeRoot, observation);
         statusGrid.Rows[0].Cells[1].Value = observation.ServerReady ? "起動済み" : "確認中…";
         statusGrid.Rows[1].Cells[1].Value = observation.DesktopVerified ? "接続済み" : "接続待ち…";
         statusGrid.Rows[2].Cells[1].Value = observation.BridgeStatus;
-
-        if (monitorExisting)
-        {
-            summaryLabel.Text = componentStop != null ? "終了処理中…" : "起動中のアプリ";
-            statusGrid.Rows[0].Cells[1].Value = observation.ServerReady ? "起動済み" : "未接続";
-            statusGrid.Rows[1].Cells[1].Value = observation.DesktopVerified ? "接続済み" : observation.DesktopAlive ? "起動済み・共有未接続" : "未起動";
-            progressBar.Style = ProgressBarStyle.Blocks;
-            progressBar.Value = observation.ServerReady ? 100 : 0;
-            return;
-        }
 
         Dictionary<string, object> receipt = ReadProgress(progressPath, launcherProcess.Id);
         string phase = GetString(receipt, "phase");
@@ -345,58 +296,13 @@ internal sealed class SharedLaunchProgressForm : Form
             {
                 statusGrid.Rows[0].Cells[1].Value = observation.ServerReady ? "起動済み" : "接続失敗";
                 statusGrid.Rows[1].Cells[1].Value = observation.DesktopVerified ? "接続済み" : "共有接続失敗";
-                ShowFailure("共有接続を確認できません。", "共有 App Server または Desktop の接続が途切れました。失敗した行の再試行を選んでください。");
+                ShowFailure("共有接続を確認できません。", "共有 App Server または Desktop の接続が途切れました。全て強制停止して起動し直してください。");
                 return;
             }
             ShowFailure("今回の共有起動が終了しました。",
                 "終了コード: " + launcherProcess.ExitCode.ToString(CultureInfo.InvariantCulture) +
                 "。今回の起動結果を取得できないか、共有接続が未完了です。結果ファイル: " + progressPath);
         }
-    }
-
-    private void StopComponent(string component)
-    {
-        if (closingRequested || componentStop != null) return;
-        try
-        {
-            if (launcherProcess != null && !launcherProcess.HasExited)
-                File.WriteAllText(progressPath + ".cancel", "component stop requested");
-            string operation = Guid.NewGuid().ToString();
-            componentStopResult = Path.Combine(launcherRoot, "state", "component-stop-" + operation + ".json");
-            var info = new ProcessStartInfo
-            {
-                FileName = startInfo.FileName,
-                Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File \"" +
-                    Path.Combine(launcherRoot, "Stop-CodexComponent.ps1") + "\" -Force -Component " + component +
-                    " -OperationId " + operation + " -ResultPath \"" + componentStopResult + "\"",
-                WorkingDirectory = launcherRoot, UseShellExecute = false, CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            info.EnvironmentVariables.Remove("PSExecutionPolicyPreference");
-            componentStop = Process.Start(info);
-            if (componentStop == null) throw new InvalidOperationException("終了処理を開始できませんでした。");
-            foreach (Button button in stopButtons) button.Enabled = false;
-            timer.Start();
-        }
-        catch (Exception error) { ShowFailure("終了処理を開始できませんでした。", error.Message); }
-    }
-
-    private void ObserveComponentStop()
-    {
-        if (componentStop == null || !componentStop.HasExited) return;
-        int exitCode = componentStop.ExitCode;
-        componentStop.Dispose();
-        componentStop = null;
-        monitorExisting = true;
-        foreach (Button button in stopButtons) button.Enabled = true;
-        try
-        {
-            var result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
-                ReadReplaceableStateFile(componentStopResult));
-            if (exitCode != 0 || GetString(result, "phase") != "completed")
-                ShowDetail(GetString(result, "error") + Environment.NewLine + componentStopResult);
-        }
-        catch (Exception error) { ShowDetail(error.Message + Environment.NewLine + componentStopResult); }
     }
 
     private void RequestClose(object sender, FormClosingEventArgs eventArgs)
@@ -486,68 +392,21 @@ internal sealed class SharedLaunchProgressForm : Form
     internal static SharedRuntimeObservation ReadObservation(string stateFilePath)
     {
         var result = new SharedRuntimeObservation();
-        if (!File.Exists(stateFilePath))
-            return result;
-
+        result.Endpoint = "ws://127.0.0.1:8798";
+        result.ServerReady = ProbeLoopbackReady("http://127.0.0.1:8798/readyz");
+        var desktopProcessIds = new List<int>();
         try
         {
-            var serializer = new JavaScriptSerializer();
-            var state = serializer.Deserialize<Dictionary<string, object>>(
-                ReadReplaceableStateFile(stateFilePath));
-
-            object supervisorValue;
-            DateTimeOffset recordedAt;
-            if (state.TryGetValue("supervisorProcessId", out supervisorValue) &&
-                DateTimeOffset.TryParse(GetString(state, "startedAt"), out recordedAt))
+            foreach (Process desktop in Process.GetProcessesByName("ChatGPT"))
             {
-                try
-                {
-                    using (var supervisor = Process.GetProcessById(Convert.ToInt32(supervisorValue, CultureInfo.InvariantCulture)))
-                        result.SupervisorAlive = !supervisor.HasExited &&
-                            supervisor.SessionId == Process.GetCurrentProcess().SessionId &&
-                            supervisor.StartTime.ToUniversalTime() <= recordedAt.UtcDateTime;
-                }
-                catch (ArgumentException) { }
-                catch (InvalidOperationException) { }
-                catch (System.ComponentModel.Win32Exception) { }
+                using (desktop) desktopProcessIds.Add(desktop.Id);
             }
-
-            object processValue;
-            object readyUrlValue;
-            object desktopValue;
-            object desktopProcessIdsValue;
-            object desktopExecutableValue;
-            if (!state.TryGetValue("serverProcessId", out processValue) ||
-                !state.TryGetValue("readyUrl", out readyUrlValue) ||
-                !state.TryGetValue("desktopConnectionVerified", out desktopValue) ||
-                !state.TryGetValue("desktopProcessIds", out desktopProcessIdsValue) ||
-                !state.TryGetValue("desktopExecutable", out desktopExecutableValue))
-                return result;
-
-            int processId = Convert.ToInt32(processValue, CultureInfo.InvariantCulture);
-            bool desktopVerified = desktopValue is bool && (bool)desktopValue;
-            string readyUrl = readyUrlValue as string;
-            string desktopExecutable = desktopExecutableValue as string;
-            result.DesktopAlive = HasLiveDesktopProcess(desktopProcessIdsValue as IEnumerable, desktopExecutable);
-            using (Process process = Process.GetProcessById(processId))
-            {
-                if (process.HasExited)
-                    return result;
-            }
-
-            Uri readyUri;
-            if (!Uri.TryCreate(readyUrl, UriKind.Absolute, out readyUri)) return result;
-            result.Endpoint = "ws://127.0.0.1:" + readyUri.Port.ToString(CultureInfo.InvariantCulture);
-            result.ServerReady = HasOwnedLoopbackTcp(new[] { processId }, readyUri.Port, false) && ProbeLoopbackReady(readyUrl);
-            result.DesktopVerified = result.ServerReady && desktopVerified &&
-                HasLiveDesktopProcess(desktopProcessIdsValue as IEnumerable, desktopExecutable) &&
-                HasOwnedLoopbackTcp(desktopProcessIdsValue as IEnumerable, readyUri.Port, true);
-            return result;
         }
-        catch
-        {
-                return result;
-        }
+        catch { desktopProcessIds.Clear(); }
+        result.DesktopAlive = desktopProcessIds.Count > 0;
+        result.DesktopVerified = result.ServerReady &&
+            HasOwnedLoopbackTcp(desktopProcessIds, 8798, true);
+        return result;
     }
 
     [DllImport("iphlpapi.dll", SetLastError = true)]
@@ -698,7 +557,6 @@ internal sealed class SharedLaunchProgressForm : Form
         timer.Dispose();
         if (launcherProcess != null)
             launcherProcess.Dispose();
-        if (componentStop != null) componentStop.Dispose();
     }
 }
 
@@ -771,6 +629,25 @@ internal static class CodexSharedLauncher
             File.Exists);
     }
 
+    private static void StopOtherLaunchers()
+    {
+        int currentProcessId = Process.GetCurrentProcess().Id;
+        string currentExecutable = Process.GetCurrentProcess().MainModule.FileName;
+        foreach (Process process in Process.GetProcessesByName("CodexSharedLauncher"))
+        {
+            using (process)
+            {
+                if (process.Id == currentProcessId) continue;
+                string executable;
+                try { executable = process.MainModule.FileName; }
+                catch { continue; }
+                if (!String.Equals(executable, currentExecutable, StringComparison.OrdinalIgnoreCase)) continue;
+                process.Kill();
+                process.WaitForExit(5000);
+            }
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -788,6 +665,8 @@ internal static class CodexSharedLauncher
             if (!File.Exists(scriptPath))
                 throw new FileNotFoundException("The launcher script was not found.", scriptPath);
 
+            StopOtherLaunchers();
+
             var startInfo = new ProcessStartInfo
             {
                 FileName = powerShellPath,
@@ -802,6 +681,10 @@ internal static class CodexSharedLauncher
 
             if (noDialogs)
             {
+                string backgroundProgress = Path.Combine(launcherRoot, "state", "startup-" + Guid.NewGuid().ToString("N") + ".json");
+                startInfo.Arguments += " -InteractiveWorker -ForceCleanStart -LauncherUiProcessId " +
+                    Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) +
+                    " -RetryStep All -ProgressPath \"" + backgroundProgress + "\"";
                 Process process = Process.Start(startInfo);
                 if (process != null)
                     process.Dispose();

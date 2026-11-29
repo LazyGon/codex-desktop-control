@@ -32,7 +32,8 @@ function fixture(t) {
       + `conversationId=${id} method=thread/resume errorCode=${errorCode} hadPending=true hostId=local durationMs=0\n`);
   }
   const live = { status: 'notLoaded', activeTurn: null, catalogMisses: 0, releaseUnconfirmed: false,
-    loadedRace: false, contexts: [], releases: [], calls: [], deliveries: [], nav: [] };
+    loadedRace: false, contexts: [], releases: [], calls: [], deliveries: [], nav: [],
+    connections: [{ pid: process.pid, startedAt: state.startedAt }] };
   const { promise: afterTwoReads, resolve: readTwice } = Promise.withResolvers();
   const { promise: loadedWithoutProof, resolve: readLoadedWithoutProof } = Promise.withResolvers();
   let afterNav = 0;
@@ -75,7 +76,8 @@ function fixture(t) {
     throw new Error(`Unexpected call: ${method}`);
   } };
   const route = () => createRuntimeCompletionRoute(client, {
-    endpoint, expectedServerPid: process.pid, statePath, localAppData: root,
+    endpoint, expectedServerPid: process.pid, stateRoot: path.dirname(statePath), localAppData: root,
+    inspectConnections: () => live.connections,
     requestId: 'b420a9c1-b3db-43b3-9026-c44763c967a1',
   });
   const deliver = () => deliverRuntimeCompletion(client, threadId, 'update settled', route());
@@ -140,8 +142,7 @@ test('a changed shared runtime prevents a pending notification', { timeout: 1000
   const f = fixture(t);
   const result = f.deliver();
   await Promise.race([f.afterTwoReads, result.then(() => assert.fail('Notification arrived before Desktop proof.'))]);
-  f.state.startedAt = new Date().toISOString();
-  f.writeState();
+  f.live.connections = [];
   f.resume(threadId);
   await assert.rejects(result, /shared Desktop changed/);
   assert.deepEqual(f.live.deliveries, []);

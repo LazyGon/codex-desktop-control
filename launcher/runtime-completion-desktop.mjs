@@ -1,27 +1,26 @@
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { sharedStatePath, validateLoopbackEndpoint } from '../control/codex-shared.mjs';
-import { readJson } from '../control/shared-task-operations.mjs';
+import { sharedRuntimeDataRoot, validateLoopbackEndpoint } from '../control/codex-shared.mjs';
 import { APP_SERVER_OPERATION_TIMEOUT_MS } from '../discord-bridge/src/app-server-client.mjs';
-import { inspectDesktopClientOwner, processIsAlive } from '../discord-bridge/src/client-tool-ownership.mjs';
+import { inspectDesktopClientOwner, inspectDesktopConnections } from '../discord-bridge/src/client-tool-ownership.mjs';
 import { DesktopFirst } from '../discord-bridge/src/desktop-first.mjs';
 import { DesktopNavigation } from '../discord-bridge/src/desktop-navigation.mjs';
 
 export function createRuntimeCompletionRoute(client, { endpoint, expectedServerPid, requestId,
-  statePath = sharedStatePath, localAppData = process.env.LOCALAPPDATA }) {
+  stateRoot = sharedRuntimeDataRoot, localAppData = process.env.LOCALAPPDATA,
+  inspectConnections = inspectDesktopConnections }) {
   if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(requestId)) {
     throw new Error('A valid refresh request ID is required.');
   }
   const canonicalEndpoint = validateLoopbackEndpoint(endpoint);
   const readRuntime = () => {
-    const state = readJson(statePath);
-    const owner = inspectDesktopClientOwner({ launcherStatePath: statePath, appServerUrl: canonicalEndpoint });
-    const generation = [canonicalEndpoint, state.serverProcessId, state.startedAt].join('|');
-    if (owner.state !== 'present' || owner.generation !== generation || state.serverProcessId !== expectedServerPid
-      || validateLoopbackEndpoint(state.websocketUrl) !== canonicalEndpoint) {
+    const owner = inspectDesktopClientOwner({ appServerUrl: canonicalEndpoint, inspectConnections });
+    const connections = inspectConnections();
+    const generation = canonicalEndpoint;
+    if (owner.state !== 'present' || owner.generation !== generation || connections.length === 0) {
       throw new Error('The verified shared Desktop changed before completion delivery.');
     }
-    return { state, generation };
+    return { connections, generation };
   };
   const initialGeneration = readRuntime().generation;
   const observeLoadedSince = Date.now();
@@ -38,15 +37,16 @@ export function createRuntimeCompletionRoute(client, { endpoint, expectedServerP
   const navigation = new DesktopNavigation({ retryDelayMs: 5_000 });
   let navigationUnavailable = false;
   const coordinator = new DesktopFirst({
-    directory: path.join(path.dirname(statePath), 'runtime-handoffs', requestId, 'completion-desktop'),
+    directory: path.join(stateRoot, 'runtime-handoffs', requestId, 'completion-desktop'),
     runtime: () => {
       if (!localAppData) throw new Error('The shared Desktop log location is unavailable.');
-      const { state, generation } = verifyRuntime();
+      const { connections, generation } = verifyRuntime();
       return {
-        generation, startedAt: state.startedAt, desktopPids: state.desktopProcessIds.filter(processIsAlive),
+        generation, startedAt: connections.map((entry) => entry.startedAt).sort()[0],
+        desktopPids: connections.map((entry) => entry.pid),
         logRoots: [
           path.join(localAppData, 'Codex', 'Logs'),
-          path.join(localAppData, 'Packages', state.packageFamilyName, 'LocalCache', 'Local', 'Codex', 'Logs'),
+          path.join(localAppData, 'Packages', 'OpenAI.Codex_2p2nqsd0c76g0', 'LocalCache', 'Local', 'Codex', 'Logs'),
         ],
       };
     },

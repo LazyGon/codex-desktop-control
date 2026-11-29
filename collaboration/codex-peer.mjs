@@ -1,6 +1,6 @@
 import path from 'node:path';
-import { validateSharedRuntime, sharedStatePath } from '../control/codex-shared.mjs';
-import { connectCanonical, readJson, deliveryFor } from '../control/shared-task-operations.mjs';
+import { validateSharedRuntime } from '../control/codex-shared.mjs';
+import { connectCanonical, deliveryFor } from '../control/shared-task-operations.mjs';
 import { createRuntimeCompletionRoute } from '../launcher/runtime-completion-desktop.mjs';
 import { rolloutOutcome, rolloutTurn } from './rollout-truth.mjs';
 
@@ -10,13 +10,9 @@ const peerModels = new Set(['gpt-6-luna', 'gpt-6-sol', 'gpt-6.1-sol', 'gpt-6.1-t
 const peerEfforts = new Set(['low', 'medium', 'high', 'xhigh']);
 
 export async function connectPeer() {
-  const before = readJson(sharedStatePath);
   const runtime = await validateSharedRuntime();
   const client = await connectCanonical();
-  const after = readJson(sharedStatePath);
-  if (client.url !== runtime.endpoint || before.startedAt !== after.startedAt
-    || after.serverProcessId !== runtime.serverProcessId || after.websocketUrl !== runtime.endpoint
-    || after.serverSha256?.toUpperCase() !== runtime.serverSha256) {
+  if (client.url !== runtime.endpoint) {
     client.close(); throw new Error('The canonical runtime changed while connecting; no request was dispatched.');
   }
   return { client, runtime };
@@ -63,7 +59,6 @@ export async function sendPeer({ client, runtime, request, message, record, pers
   if (request.deliveryRoute !== undefined && !['desktop', 'appserver'].includes(request.deliveryRoute)) {
     throw Object.assign(new Error('deliveryRoute must be desktop or appserver.'), { notDispatched: true });
   }
-  const canonical = readJson(runtime.statePath);
   const route = routeFactory(client, {
     endpoint: runtime.endpoint, expectedServerPid: runtime.serverProcessId,
     requestId: request.operationId,
@@ -88,7 +83,7 @@ export async function sendPeer({ client, runtime, request, message, record, pers
   // An explicit task request can add work, but never silently reactivate an intentionally paused goal.
   requireRunnableGoal(before.goal);
   record.threadId = request.threadId;
-  record.runtime = { serverProcessId: canonical.serverProcessId, startedAt: canonical.startedAt };
+  record.runtime = { endpoint: runtime.endpoint };
   const completed = new Map();
   const capture = event => {
     if (event.method === 'turn/completed' && event.params?.threadId === request.threadId) completed.set(event.params.turn.id, true);

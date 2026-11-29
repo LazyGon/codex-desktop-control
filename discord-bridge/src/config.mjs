@@ -14,12 +14,6 @@ const defaultSharedLauncherPath = path.join(
   'launcher',
   'CodexSharedLauncher.exe',
 );
-const defaultLauncherStatePath = path.join(
-  path.dirname(bridgeRoot),
-  'launcher',
-  'state',
-  'current.json',
-);
 const defaultCodexStateRoot = String(process.env.CODEX_HOME ?? '').trim()
   ? path.resolve(process.env.CODEX_HOME)
   : path.join(os.homedir(), '.codex');
@@ -81,10 +75,8 @@ const defaults = {
   fileShareArchiverPath: null,
   autoStartSharedDesktop: true,
   sharedLauncherPath: defaultSharedLauncherPath,
-  launcherStatePath: defaultLauncherStatePath,
   clientToolOwnerTimeoutMs: 300_000,
   desktopGlobalStatePath: path.join(defaultCodexStateRoot, '.codex-global-state.json'),
-  appServerUrl: null,
 };
 
 export function resolveDiscordTimeoutConfig(config) {
@@ -151,9 +143,6 @@ export function loadConfig() {
   if (config.desktopGlobalStatePath && !path.isAbsolute(config.desktopGlobalStatePath)) {
     config.desktopGlobalStatePath = path.resolve(bridgeRoot, config.desktopGlobalStatePath);
   }
-  if (config.launcherStatePath && !path.isAbsolute(config.launcherStatePath)) {
-    config.launcherStatePath = path.resolve(bridgeRoot, config.launcherStatePath);
-  }
   if (config.reviewerAccessorRoot && !path.isAbsolute(config.reviewerAccessorRoot)) {
     config.reviewerAccessorRoot = path.resolve(bridgeRoot, config.reviewerAccessorRoot);
   }
@@ -165,17 +154,11 @@ export function loadConfig() {
   if (!['quiet', 'normal', 'verbose'].includes(config.defaultWatchLevel)) {
     errors.push('defaultWatchLevel must be quiet, normal, or verbose.');
   }
-  if (config.appServerUrl && !/^wss?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/.*)?$/i.test(config.appServerUrl)) {
-    errors.push('appServerUrl must be a loopback ws:// or wss:// URL.');
-  }
   if (typeof config.autoStartSharedDesktop !== 'boolean') {
     errors.push('autoStartSharedDesktop must be boolean.');
   }
   if (!config.desktopGlobalStatePath || !path.isAbsolute(config.desktopGlobalStatePath)) {
     errors.push('desktopGlobalStatePath must be an absolute path.');
-  }
-  if (!config.launcherStatePath || !path.isAbsolute(config.launcherStatePath)) {
-    errors.push('launcherStatePath must be an absolute path.');
   }
   if (!Number.isInteger(config.clientToolOwnerTimeoutMs)
     || config.clientToolOwnerTimeoutMs < 300_000
@@ -300,16 +283,7 @@ function localAppServerEndpoint(url, source) {
 }
 
 export function discoverEndpoint(config) {
-  if (config.appServerUrl) return localAppServerEndpoint(config.appServerUrl, 'config');
-  const candidates = [config.launcherStatePath ?? defaultLauncherStatePath];
-  for (const candidate of candidates) {
-    const state = readJsonIfPresent(candidate);
-    if (state?.websocketUrl) return localAppServerEndpoint(state.websocketUrl, candidate);
-  }
-  if (process.env.CODEX_APP_SERVER_WS_URL) {
-    return localAppServerEndpoint(process.env.CODEX_APP_SERVER_WS_URL, 'environment');
-  }
-  return { url: 'ws://127.0.0.1:8798', source: 'default' };
+  return localAppServerEndpoint('ws://127.0.0.1:8798', 'fixed');
 }
 
 export function ensureRuntimeDirectories() {

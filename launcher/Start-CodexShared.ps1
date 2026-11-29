@@ -18,6 +18,9 @@ param(
 
     [switch]$InteractiveWorker,
 
+    [switch]$ForceCleanStart,
+    [int]$LauncherUiProcessId = 0,
+
     [switch]$RuntimeSupervisor,
     [switch]$DesktopBrowserAccessTrial,
 
@@ -94,6 +97,7 @@ if (-not (Test-Path -LiteralPath $codexAppToolsBridgeScript -PathType Leaf)) {
 . $desktopPackageScript
 . (Join-Path $launcherRoot 'CodexDesktopStartup.ps1')
 . (Join-Path $launcherRoot 'CodexDesktopConnection.ps1')
+. (Join-Path $launcherRoot 'CodexSuiteProcesses.ps1')
 . (Join-Path $launcherRoot 'CodexRuntimeHandoff.ps1')
 . $processEnvironmentScript
 . $codexAppToolsConfigScript
@@ -625,6 +629,12 @@ try {
         exit 0
     }
     $packageInfo = Get-CodexPackageRuntime -Package (Get-CodexDesktopPackageInfo -RequireBundledRuntime) -CacheRoot $cacheRoot
+    if ($ForceCleanStart) {
+        Write-LauncherProgress -Phase 'stopping' -Summary '既存のCodex関連アプリを全て強制停止しています。'
+        Stop-CodexSuiteProcesses -LauncherRoot $launcherRoot -PackageInfo $packageInfo `
+            -ExcludeProcessIds @($PID, $LauncherUiProcessId)
+        Remove-Item -LiteralPath $statePath -Force -ErrorAction SilentlyContinue
+    }
     if ($ReuseOnlyServerProcessId -gt 0) {
         $reuse = Get-ReusableRuntimeState -PackageInfo $packageInfo -PortNumber $Port
         Assert-CodexDesktopReuseIdentity $reuse $ReuseOnlyServerProcessId $ReuseOnlyServerStartedAt
@@ -648,7 +658,7 @@ try {
     }
 
     $existingDesktop = [pscustomobject]@{ Handled = $false; ReconnectRoots = @() }
-    if (-not $SelfTest) {
+    if (-not $SelfTest -and -not $ForceCleanStart) {
         $existingDesktop = Resolve-ExistingDesktopStartup -PackageInfo $packageInfo -PortNumber $Port `
             -ServerOnly:$ServerOnly -RetryDesktop:($RetryStep -eq 'Desktop' -and $ReuseOnlyServerProcessId -eq 0) -DesktopBrowserAccessTrial:$DesktopBrowserAccessTrial
         if ($existingDesktop.Handled) {
@@ -656,7 +666,7 @@ try {
             $startupHandled = $true
         }
     }
-    if (-not $SelfTest -and -not $startupHandled) {
+    if (-not $SelfTest -and -not $ForceCleanStart -and -not $startupHandled) {
         $reusableRuntime = Get-ReusableRuntimeState -PackageInfo $packageInfo -PortNumber $Port
         if ($ReuseOnlyServerProcessId -gt 0) {
             Assert-CodexDesktopReuseIdentity $reusableRuntime $ReuseOnlyServerProcessId $ReuseOnlyServerStartedAt
@@ -682,13 +692,18 @@ try {
     }
 
     if (-not $startupHandled) {
-        $mutexName = "Local\CodexSharedServerLauncher-$Port"
-        $mutex = [Threading.Mutex]::new($false, $mutexName)
-        try {
-            $ownsMutex = $mutex.WaitOne(0)
-        }
-        catch [Threading.AbandonedMutexException] {
+        if ($ForceCleanStart) {
             $ownsMutex = $true
+        }
+        else {
+            $mutexName = "Local\CodexSharedServerLauncher-$Port"
+            $mutex = [Threading.Mutex]::new($false, $mutexName)
+            try {
+                $ownsMutex = $mutex.WaitOne(0)
+            }
+            catch [Threading.AbandonedMutexException] {
+                $ownsMutex = $true
+            }
         }
         if (-not $ownsMutex) {
             if ($DesktopBrowserAccessTrial) { throw 'Another launcher owns the shared runtime. The trial was not applied.' }
@@ -781,7 +796,7 @@ try {
             startedAt = (Get-Date).ToString('o')
             logPath = $logPath
         }
-        Write-RuntimeState -State $runtimeState
+        # Runtime discovery uses the fixed loopback endpoint. No persistent runtime-owner state is written.
 
         if ($SelfTest) {
             $readyResponse = Invoke-WebRequest -UseBasicParsing -Uri $runtimeState.readyUrl -TimeoutSec 2

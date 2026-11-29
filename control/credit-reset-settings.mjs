@@ -45,7 +45,7 @@ async function main(args) {
   if(command!=='configure')throw new Error('Expected configure, status or disable');
   const threads=args.flatMap((arg,i)=>arg==='--paid-thread'?[args[i+1]]:[]);
   const config=getConfig();
-  const client=await connectCanonical({statePath:config.sharedStatePath,requestTimeoutMs:null});
+  const client=await connectCanonical({requestTimeoutMs:null});
   try{return await configureCreditPolicy(client,getConfig,setConfig,Number(option('threshold','10000')),threads);}
   finally{client.close();}
 }

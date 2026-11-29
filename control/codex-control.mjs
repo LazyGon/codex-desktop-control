@@ -12,9 +12,6 @@ const logDir = path.join(rootDir, 'logs');
 fs.mkdirSync(stateDir, { recursive: true });
 fs.mkdirSync(logDir, { recursive: true });
 
-const stateCandidates = [
-  path.join(rootDir, 'launcher', 'state', 'current.json'),
-];
 
 function nowIso() {
   return new Date().toISOString();
@@ -72,22 +69,7 @@ function readJsonIfPresent(filePath) {
 
 function discoverEndpoint(explicitUrl) {
   if (explicitUrl) return { url: explicitUrl, source: '--url', runtimeState: null };
-  if (process.env.CODEX_APP_SERVER_WS_URL) {
-    return {
-      url: process.env.CODEX_APP_SERVER_WS_URL,
-      source: 'process environment',
-      runtimeState: null,
-    };
-  }
-
-  for (const candidate of stateCandidates) {
-    const state = readJsonIfPresent(candidate);
-    if (state?.websocketUrl) {
-      return { url: state.websocketUrl, source: candidate, runtimeState: state };
-    }
-  }
-
-  return { url: 'ws://127.0.0.1:8798', source: 'default', runtimeState: null };
+  return { url: 'ws://127.0.0.1:8798', source: 'fixed', runtimeState: null };
 }
 
 function readyUrl(websocketUrl) {

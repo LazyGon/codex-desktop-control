@@ -8886,7 +8886,6 @@ export class DiscordController {
     let ownership;
     try {
       ownership = this.desktopClientInspector({
-        launcherStatePath: this.config.launcherStatePath,
         appServerUrl: this.codex.status?.().endpoint ?? this.config.appServerUrl,
       });
     } catch (error) {

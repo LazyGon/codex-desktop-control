@@ -1,6 +1,4 @@
-import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -9,30 +7,8 @@ import { routeCodexArguments } from './codex-routing.mjs';
 
 const controlDir = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.dirname(controlDir);
-export const sharedStatePath = path.join(rootDir, 'launcher', 'state', 'current.json');
+export const sharedRuntimeDataRoot = path.join(rootDir, 'launcher', 'state');
 export const readyTimeoutMilliseconds = 300_000;
-
-function sleep(milliseconds) {
-  return new Promise(resolve => setTimeout(resolve, milliseconds));
-}
-
-function readJson(filePath) {
-  const content = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-  return JSON.parse(content);
-}
-
-function sha256(filePath) {
-  return createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').toUpperCase();
-}
-
-function processIsAlive(processId) {
-  try {
-    process.kill(processId, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 export function validateLoopbackEndpoint(value) {
   let endpoint;
@@ -68,110 +44,42 @@ function readyUrl(websocketUrl) {
   return url.toString();
 }
 
-async function waitUntilReady(websocketUrl, {
-  fetchImplementation,
-  timeoutMilliseconds,
-  isProcessAlive,
-  serverProcessId,
-}) {
-  if (timeoutMilliseconds === null) {
-    if (!isProcessAlive(serverProcessId)) {
-      throw new Error(`Shared app-server process is not running: ${serverProcessId}`);
-    }
-    const response = await fetchImplementation(readyUrl(websocketUrl));
-    if (response.status !== 200) throw new Error(`Shared app-server readiness returned HTTP ${response.status}.`);
-    return;
-  }
-  const deadline = Date.now() + timeoutMilliseconds;
-  let lastError = null;
-
-  while (Date.now() < deadline) {
-    if (!isProcessAlive(serverProcessId)) {
-      throw new Error(`Shared app-server process is not running: ${serverProcessId}`);
-    }
-
-    const remaining = deadline - Date.now();
-    try {
-      const response = await fetchImplementation(readyUrl(websocketUrl), {
-        signal: AbortSignal.timeout(Math.max(1, Math.min(10_000, remaining))),
-      });
-      if (response.status === 200) return;
-      lastError = new Error(`Shared app-server readiness returned HTTP ${response.status}.`);
-    } catch (error) {
-      lastError = error;
-    }
-
-    await sleep(Math.min(500, Math.max(0, deadline - Date.now())));
-  }
-
-  throw new Error(
-    `Shared app-server did not become ready within ${Math.round(timeoutMilliseconds / 1000)} seconds.`
-      + (lastError?.message ? ` ${lastError.message}` : ''),
-  );
+function discoverSharedServerExecutable() {
+  if (process.platform !== 'win32') return 'codex';
+  const script = [
+    "$listeners=@(Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 8798 -ErrorAction Stop)",
+    "if($listeners.Count -ne 1){throw 'Expected one shared app-server listener.'}",
+    "$owner=Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$listeners[0].OwningProcess)",
+    "if(-not $owner -or [IO.Path]::GetFileName([string]$owner.ExecutablePath) -ine 'codex.exe' -or [string]$owner.CommandLine -notmatch '(?i)\\bapp-server\\b'){throw 'Port 8798 is not owned by Codex app-server.'}",
+    '[Console]::Out.Write([string]$owner.ExecutablePath)',
+  ].join(';');
+  return spawnSync('powershell.exe', ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script], {
+    encoding: 'utf8', windowsHide: true,
+  }).stdout.trim();
 }
 
-function sameRuntime(left, right) {
-  return left.websocketUrl === right.websocketUrl
-    && left.serverProcessId === right.serverProcessId
-    && left.serverExecutable === right.serverExecutable
-    && left.serverSha256 === right.serverSha256;
-}
 
 export async function validateSharedRuntime({
-  statePath = sharedStatePath,
   fetchImplementation = globalThis.fetch,
   timeoutMilliseconds = readyTimeoutMilliseconds,
-  isProcessAlive = processIsAlive,
+  discoverServerExecutable = discoverSharedServerExecutable,
 } = {}) {
-  if (!fs.existsSync(statePath)) {
-    throw new Error(`Shared launcher state was not found: ${statePath}`);
-  }
-
-  const state = readJson(statePath);
-  const endpoint = validateLoopbackEndpoint(state.websocketUrl);
-  const serverProcessId = Number(state.serverProcessId);
-  if (!Number.isInteger(serverProcessId) || serverProcessId <= 0) {
-    throw new Error('Shared launcher state does not contain a valid server process id.');
-  }
-
-  if (state.desktopConnectionVerified !== true && state.mode !== 'server') {
-    throw new Error('The shared launcher has not verified the Desktop connection.');
-  }
-
-  if (typeof state.serverExecutable !== 'string' || !path.isAbsolute(state.serverExecutable)) {
-    throw new Error('Shared launcher state does not contain an absolute server executable path.');
-  }
-  if (!fs.existsSync(state.serverExecutable) || !fs.statSync(state.serverExecutable).isFile()) {
-    throw new Error(`Shared app-server executable was not found: ${state.serverExecutable}`);
-  }
-
-  if (!/^[A-Fa-f0-9]{64}$/.test(String(state.serverSha256 ?? ''))) {
-    throw new Error('Shared launcher state does not contain a valid server SHA-256.');
-  }
-  const actualHash = sha256(state.serverExecutable);
-  if (actualHash !== state.serverSha256.toUpperCase()) {
-    throw new Error('Shared app-server executable does not match the launcher state SHA-256.');
-  }
-
-  await waitUntilReady(endpoint, {
-    fetchImplementation,
-    timeoutMilliseconds,
-    isProcessAlive,
-    serverProcessId,
+  const endpoint = 'ws://127.0.0.1:8798';
+  const response = await fetchImplementation(readyUrl(endpoint), {
+    signal: AbortSignal.timeout(timeoutMilliseconds ?? 10_000),
   });
-
-  const currentState = readJson(statePath);
-  if (!sameRuntime(state, currentState)) {
-    throw new Error('Shared launcher state changed during CLI validation. Run the command again.');
+  if (response.status !== 200) {
+    throw new Error(`Shared app-server readiness returned HTTP ${response.status}.`);
   }
 
+  const serverExecutable = discoverServerExecutable();
+  if (!serverExecutable) throw new Error('The live shared app-server executable could not be identified.');
   return {
-    statePath,
     endpoint,
-    serverProcessId,
-    serverExecutable: state.serverExecutable,
-    serverSha256: actualHash,
-    packageVersion: state.packageVersion ?? null,
+    serverProcessId: null,
+    serverExecutable,
+    serverSha256: null,
+    packageVersion: null,
   };
 }
 

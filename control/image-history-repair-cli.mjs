@@ -65,7 +65,7 @@ export async function main(args = process.argv.slice(2)) {
   if (!args.includes('--evidence') || !args.includes('--confirmed-image-cause')) throw Error('Specify --evidence and --confirmed-image-cause after diagnosis');
   await validateSharedRuntime({ timeoutMilliseconds: null });
   const config = validateConfig(readJson(path.join(directory, 'config.json')));
-  const client = await connectCanonical({ requestTimeoutMs: null, statePath: config.sharedStatePath });
+  const client = await connectCanonical({ requestTimeoutMs: null });
   try {
     return await confirmImageCause({ client, directory, threadId, failedTurnId,
       evidenceFile: value('--evidence'), confirmedImageCause: true });

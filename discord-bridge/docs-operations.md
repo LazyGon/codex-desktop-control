@@ -14,7 +14,8 @@ between attempts and stopping after ten consecutive failed starts. A Bridge that
 remains alive for one minute resets that consecutive-failure count. A graceful
 zero exit is never restarted. The existing Scheduled Task failure policy remains
 the final fallback if the host itself exits nonzero.
-launcher remains the owner of the Desktop/app-server lifecycle.
+The launcher force-stops the prior suite and starts one Desktop/app-server/Bridge
+suite on the fixed loopback endpoint. It does not reuse a saved runtime owner.
 
 Use the Start menu folder **Codex Remote** for manual start, status, or graceful
 stop. The bridge prevents duplicate instances with `data\bridge.lock`.
@@ -246,12 +247,12 @@ This rejection is intentional: the Bridge does not inherit a Desktop UI
 session or connector executor and never exposes a generic client-tool or shell
 escape hatch.
 
-Effectful `codex_app` client tools have one executor. When the shared launcher's
-current state confirms that Codex Desktop is connected to the same app-server,
+Effectful `codex_app` client tools have one executor. When the live connection
+table confirms that Codex Desktop is connected to the fixed app-server,
 Desktop owns the request and the Bridge waits for `serverRequest/resolved` or
-subsequent source-turn progress without executing it. If every recorded Desktop process is gone while the
-recorded app-server generation is still alive, the Bridge provides the existing
-fallback once. An unreadable, stale, or mismatched owner state fails closed
+subsequent source-turn progress without executing it. If no Desktop owns that
+connection, the Bridge provides the existing fallback once. An unreadable or
+ambiguous live owner state fails closed
 after five minutes and posts an alert; it never guesses by performing the side
 effect. The app-server generation plus request ID and final Bridge response are
 persisted in `data\state.json`, so reconnect delivery cannot repeat an already

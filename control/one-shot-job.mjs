@@ -71,9 +71,8 @@ async function main() {
     try {
       const {thread}=await client.call('thread/read', { threadId: state.threadId, includeTurns: false });
       if(state.workspace&&path.resolve(thread.cwd).toLowerCase()!==path.resolve(state.workspace).toLowerCase())throw new Error('Completion owner workspace changed.');
-      const canonical=readJson(path.join(repository,'launcher/state/current.json'));
       state.completionRouteRequestId??=randomUUID();saveJson(jobPath,state);
-      const route=createRuntimeCompletionRoute(client,{endpoint:canonical.websocketUrl,expectedServerPid:canonical.serverProcessId,requestId:state.completionRouteRequestId});
+      const route=createRuntimeCompletionRoute(client,{endpoint:'ws://127.0.0.1:8798',requestId:state.completionRouteRequestId});
       if(thread.status?.type==='notLoaded')await route.prepareDesktopThread(state.threadId);
       if(state.pausedGoalReadbackPath) {
         if(fs.existsSync(state.pausedGoalReadbackPath)) {

@@ -180,25 +180,14 @@ if ($RefreshIconOnly) {
 }
 
 $registeredUrl = [Environment]::GetEnvironmentVariable('CODEX_APP_SERVER_WS_URL', 'User')
-$runtimeStateCandidates = @(
-    (Join-Path $launcherRoot 'state\current.json')
-)
 $activeSharedSession = $false
-foreach ($runtimeStatePath in $runtimeStateCandidates) {
-    if (-not (Test-Path -LiteralPath $runtimeStatePath -PathType Leaf)) {
-        continue
-    }
-    try {
-        $runtimeState = Get-Content -LiteralPath $runtimeStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($runtimeState.websocketUrl -eq $webSocketUrl -and $runtimeState.desktopConnectionVerified -eq $true) {
-            $activeSharedSession = $true
-            break
-        }
-    }
-    catch {
-        # A stale or partial state file must not block installation.
-    }
+try {
+    $desktopIds = @(Get-Process -Name ChatGPT -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
+    $activeSharedSession = (Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8798/readyz' -TimeoutSec 2).StatusCode -eq 200 -and
+        @(Get-NetTCPConnection -State Established -RemotePort 8798 -ErrorAction Stop |
+            Where-Object { $desktopIds -contains [int]$_.OwningProcess }).Count -gt 0
 }
+catch { $activeSharedSession = $false }
 if ($registeredUrl -eq $webSocketUrl -and -not $activeSharedSession) {
     [Environment]::SetEnvironmentVariable('CODEX_APP_SERVER_WS_URL', $null, 'User')
     Notify-EnvironmentChanged

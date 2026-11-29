@@ -27,7 +27,6 @@ $sessionsRoot = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.codex\
 $inspectionScript = Join-Path $launcherRoot 'private-turn-state.mjs'
 $projectRecoveryScript = Join-Path $launcherRoot 'restore-desktop-projects.mjs'
 $statusScript = Join-Path $repositoryRoot 'discord-bridge\Get-DiscordBridgeStatus.ps1'
-$runtimePath = Join-Path $launcherRoot 'state\current.json'
 $powerShellExecutable = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 
 function Write-Receipt {
@@ -43,18 +42,25 @@ function Get-PrivateSnapshot {
     ($output -join "`n") | ConvertFrom-Json
 }
 function Get-VerifiedNewRuntime {
-    if (-not (Test-Path -LiteralPath $runtimePath -PathType Leaf)) { return $null }
-    $state = Read-CodexHandoffJson $runtimePath
-    if ($state.websocketUrl -ne 'ws://127.0.0.1:8798' -or $state.desktopConnectionVerified -ne $true) { return $null }
     $listener = @(Get-NetTCPConnection -LocalPort 8798 -State Listen -ErrorAction SilentlyContinue)
-    if ($listener.Count -ne 1 -or $listener[0].LocalAddress -ne '127.0.0.1' -or [int]$listener[0].OwningProcess -ne [int]$state.serverProcessId) { return $null }
-    $server = Get-CimInstance Win32_Process -Filter "ProcessId=$($state.serverProcessId)"
-    if ($null -eq $server -or $server.ExecutablePath -ne $state.serverExecutable -or (Get-CodexFileSha256 -Path $state.serverExecutable) -ne $state.serverSha256) { return $null }
-    $desktopIds = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" | Where-Object { $_.ExecutablePath -eq $state.desktopExecutable } | ForEach-Object { [int]$_.ProcessId })
+    if ($listener.Count -ne 1 -or $listener[0].LocalAddress -ne '127.0.0.1') { return $null }
+    $serverProcessId = [int]$listener[0].OwningProcess
+    $server = Get-CimInstance Win32_Process -Filter "ProcessId=$serverProcessId"
+    if ($null -eq $server -or [IO.Path]::GetFileName([string]$server.ExecutablePath) -ine 'codex.exe' -or
+        [string]$server.CommandLine -notmatch '(?i)\bapp-server\b') { return $null }
+    $package = Get-CodexDesktopPackageInfo -RequireBundledRuntime
+    $desktopIds = @(Get-CimInstance Win32_Process -Filter "Name='ChatGPT.exe'" | Where-Object { $_.ExecutablePath -eq $package.DesktopExecutable } | ForEach-Object { [int]$_.ProcessId })
     $connections = @(Get-NetTCPConnection -State Established -RemotePort 8798 -ErrorAction SilentlyContinue | Where-Object { $_.RemoteAddress -in @('127.0.0.1','::1','::ffff:127.0.0.1') -and $desktopIds -contains [int]$_.OwningProcess })
     if ($connections.Count -eq 0) { return $null }
     if ((Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8798/readyz' -TimeoutSec 2).StatusCode -ne 200) { return $null }
-    return $state
+    [pscustomobject]@{
+        websocketUrl = 'ws://127.0.0.1:8798'
+        serverProcessId = $serverProcessId
+        serverExecutable = [string]$server.ExecutablePath
+        desktopExecutable = $package.DesktopExecutable
+        desktopProcessIds = $desktopIds
+        desktopConnectionVerified = $true
+    }
 }
 
 if (-not $Controller) {
@@ -213,7 +219,7 @@ try {
     Write-BootstrapLog "Latest registered package=$($package.Version), package update applied=$($receipt.packageUpdateApplied)."
     $receipt.phase = 'starting-shared-desktop'; Write-Receipt
     $progressPath = Join-Path $launcherRoot "state\bootstrap-$($request.requestId)-startup.json"
-    $supervisor = Start-Process -FilePath $powerShellExecutable -ArgumentList "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File `"$(Join-Path $launcherRoot 'Start-CodexShared.ps1')`" -NoDialogs -RuntimeSupervisor -ProgressPath `"$progressPath`"" -WindowStyle Hidden -PassThru
+    $supervisor = Start-Process -FilePath $powerShellExecutable -ArgumentList "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File `"$(Join-Path $launcherRoot 'Start-CodexShared.ps1')`" -NoDialogs -RuntimeSupervisor -ForceCleanStart -ProgressPath `"$progressPath`"" -WindowStyle Hidden -PassThru
     $receipt.supervisorProcessId = $supervisor.Id; $receipt.supervisorStartTimeUtc = $supervisor.StartTime.ToUniversalTime().ToString('o'); $receipt.progressPath = $progressPath; Write-Receipt
     $startupWatch = [Diagnostics.Stopwatch]::StartNew()
     $lastProgressSeconds = 0.0; $lastStage = 0; $progressOffsets = @{}

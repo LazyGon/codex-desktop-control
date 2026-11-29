@@ -627,12 +627,12 @@ test('complete discovery pages canonical metadata without rollout repair or hist
   }), [{ id: 'new-task', updatedAt: 2 }, { id: 'older-task', updatedAt: 1 }]);
 });
 
-test('Bridge waits for the verified Desktop generation before connecting or resuming work', async (context) => {
+test('Bridge waits for a verified live Desktop connection before connecting or resuming work', async (context) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-service-desktop-ready-'));
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(server, 'listening');
   const url = `ws://127.0.0.1:${server.address().port}`;
-  let owner = { state: 'ambiguous', generation: 'starting', reason: 'desktop-connection-unverified' };
+  let owner = { state: 'ambiguous', generation: url, reason: 'desktop-connection-unverified' };
   let connections = 0;
   const calls = [];
   server.on('connection', (socket) => {
@@ -642,9 +642,6 @@ test('Bridge waits for the verified Desktop generation before connecting or resu
       if (request.id == null) return;
       calls.push([connection, request.method]);
       let result = {};
-      if (request.method === 'initialize' && connection === 1) {
-        owner = { state: 'present', generation: 'replacement' };
-      }
       if (request.method === 'thread/turns/list') {
         result = { data: [{ id: 'active-turn', status: 'inProgress', items: [] }] };
       }
@@ -677,13 +674,12 @@ test('Bridge waits for the verified Desktop generation before connecting or resu
   assert.equal(service.connected, false);
   assert.equal(connections, 0);
 
-  owner = { state: 'present', generation: 'verified' };
+  owner = { state: 'present', generation: url };
   const [outcome] = await restored;
-  assert.deepEqual(calls.filter(([connection]) => connection === 1), [[1, 'initialize']]);
-  assert.deepEqual(calls.filter(([connection]) => connection === 2).map(([, method]) => method), [
-    'initialize', 'thread/turns/list', 'thread/resume', 'thread/turns/list',
+  assert.deepEqual(calls.filter(([connection]) => connection === 1).map(([, method]) => method), [
+    'initialize', 'thread/turns/list',
   ]);
-  assert.equal(outcome.restored, 1);
+  assert.equal(outcome.restored, 0);
   assert.equal(service.status().desktopWaitReason, null);
 });
 
@@ -699,6 +695,7 @@ test('CodexService fallback starts the shared launcher without interactive dialo
     config: { autoStartSharedDesktop: true, sharedLauncherPath: launcherPath, taskListLimit: 20 },
     stateStore: { bindings: () => [], projectCategories: () => [] },
     discoverEndpoint: () => ({ url: 'ws://127.0.0.1:1', source: 'test' }),
+    inspectDesktopOwner: () => ({ state: 'absent', generation: 'ws://127.0.0.1:1' }),
     logDir: directory,
     spawnProcess: (file, args, options) => {
       spawnCount += 1;
@@ -750,6 +747,7 @@ test('a logon-managed Bridge reconnect never starts a second launcher', async (c
     config: { autoStartSharedDesktop: true, sharedLauncherPath: launcherPath },
     stateStore: { bindings: () => [], projectCategories: () => [] },
     discoverEndpoint: () => ({ url: 'ws://127.0.0.1:1', source: 'test' }),
+    inspectDesktopOwner: () => ({ state: 'absent', generation: 'ws://127.0.0.1:1' }),
     logDir: directory,
     spawnProcess: () => { spawnCount += 1; return { pid: 12345, unref() {} }; },
   });

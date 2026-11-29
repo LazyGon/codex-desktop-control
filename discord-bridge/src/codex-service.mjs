@@ -11,15 +11,13 @@ import {
   completionTextFromSession,
   finalTextFromTurn,
   needsSessionCompletionFallback,
-  readJsonIfPresent,
   sleep,
   threadStatusLabel,
 } from './util.mjs';
 import { isHighVolumeCodexNotification } from './codex-notification-buffer.mjs';
-import { inspectDesktopClientOwner, processIsAlive, sharedServerAvailable } from './client-tool-ownership.mjs';
+import { inspectDesktopClientOwner, inspectDesktopConnections, sharedServerAvailable } from './client-tool-ownership.mjs';
 import { forkOwnTurns } from './session-fork-info.mjs';
 import { turnTimestampMs } from './recent-history.mjs';
-import { DESKTOP_PACKAGE_FAMILY } from './browser-initialization.mjs';
 import { DesktopFirst, DesktopThreadPendingError } from './desktop-first.mjs';
 import { DesktopNavigation } from './desktop-navigation.mjs';
 
@@ -266,20 +264,17 @@ export class CodexService extends EventEmitter {
 
   #browserInitializationRuntime() {
     if (process.platform !== 'win32' || this.stopping || !this.connected || !this.clientGeneration) return null;
-    const state = readJsonIfPresent(this.config.launcherStatePath);
-    if (state?.packageFamilyName !== DESKTOP_PACKAGE_FAMILY) return null;
-    const compatible = state.desktopBrowserAccessCompatibility === true
-      || (state.desktopBrowserAccessCompatibility === undefined && state.desktopBrowserAccessTrial === true
-        && state.packageVersion === '26.1029.7803.0');
-    if (!compatible) return null;
     const owner = this.#desktopOwner(this.endpoint);
     if (owner.state !== 'present' || owner.generation !== this.clientGeneration) return null;
+    const connections = inspectDesktopConnections();
+    const desktopPids = connections.map((entry) => entry.pid);
+    if (desktopPids.length === 0) return null;
     const local = process.env.LOCALAPPDATA;
     return {
       generation: owner.generation,
-      desktopPids: state.desktopProcessIds.filter(processIsAlive),
-      desktopRootStartedAt: state.desktopRootStartedAt,
-      startedAt: state.startedAt,
+      desktopPids,
+      desktopRootStartedAt: Object.fromEntries(connections.map((entry) => [entry.pid, entry.startedAt])),
+      startedAt: connections.map((entry) => entry.startedAt).sort()[0],
       logRoots: local ? [
         path.join(local, 'Codex', 'Logs'),
         path.join(local, 'Packages', DESKTOP_PACKAGE_FAMILY, 'LocalCache', 'Local', 'Codex', 'Logs'),
@@ -929,6 +924,7 @@ export class CodexService extends EventEmitter {
       } catch (error) {
         this.#log('connect-failed', { endpoint: endpoint.url, error: error.message });
         this.emit('connectionState', { state: 'disconnected', ...this.status(), error: error.message });
+        this.#maybeStartSharedDesktop();
       } finally {
         client.close();
         if (this.client === client) this.client = null;
@@ -948,7 +944,7 @@ export class CodexService extends EventEmitter {
   }
 
   #desktopOwner(appServerUrl) {
-    return this.inspectDesktopOwner({ launcherStatePath: this.config.launcherStatePath, appServerUrl });
+    return this.inspectDesktopOwner({ appServerUrl });
   }
 
   #connectionRetryDelay() {

@@ -35,10 +35,9 @@ Use this read-only preflight in scripts or non-TTY environments:
 .\control\codex-shared.cmd --check
 ```
 
-The launcher reads `launcher/state/current.json`, requires the
-`ws://127.0.0.1:PORT` endpoint, verifies the Desktop connection, process,
-executable SHA-256, and `/readyz`, and then starts the exact same `codex.exe`
-version with `--remote`. Remote endpoint overrides are rejected.
+The shared CLI always uses `ws://127.0.0.1:8798` and verifies `/readyz` before
+connecting. It does not select an endpoint, owner, or executable from a saved
+runtime record. Remote endpoint overrides are rejected.
 
 This command is only for the interactive TUI. Existing `codex exec`, `codex
 review`, `codex resume`, and `codex fork` cannot use the upstream remote TUI

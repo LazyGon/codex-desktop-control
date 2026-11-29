@@ -7,7 +7,6 @@ import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { WebSocketServer } from 'ws';
 import { CodexService } from '../src/codex-service.mjs';
-import { inspectDesktopClientOwner } from '../src/client-tool-ownership.mjs';
 
 const THREAD = '01a1abbd-0000-7000-8000-000000000001';
 
@@ -16,12 +15,7 @@ test('server-only connects and lists, reads, starts and steers without Desktop p
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await once(server, 'listening');
   const url = `ws://127.0.0.1:${server.address().port}`;
-  const launcherStatePath = path.join(directory, 'current.json');
-  const state = {
-    websocketUrl: url, mode: 'server', serverProcessId: 100,
-    startedAt: '2026-11-11T00:00:00Z', desktopProcessIds: [], desktopConnectionVerified: false,
-  };
-  fs.writeFileSync(launcherStatePath, JSON.stringify(state));
+  let owner = { state: 'absent', generation: url };
   const calls = [];
   let activeTurn = null;
   server.on('connection', (socket) => {
@@ -46,12 +40,10 @@ test('server-only connects and lists, reads, starts and steers without Desktop p
   });
   const preparations = [];
   const service = new CodexService({
-    config: { launcherStatePath, autoStartSharedDesktop: false },
+    config: { autoStartSharedDesktop: false },
     stateStore: { bindings: () => [], projectCategories: () => [] },
     discoverEndpoint: () => ({ url, source: 'launcher' }),
-    inspectDesktopOwner: (options) => inspectDesktopClientOwner({
-      ...options, isProcessAlive: (pid) => pid === 100,
-    }),
+    inspectDesktopOwner: () => owner,
     desktopFirst: { prepare: (id) => { preparations.push(id); return 'waiting'; } },
     logDir: directory,
   });
@@ -83,7 +75,7 @@ test('server-only connects and lists, reads, starts and steers without Desktop p
     } },
   ]);
 
-  fs.writeFileSync(launcherStatePath, JSON.stringify({ ...state, serverProcessId: 101 }));
+  owner = { state: 'ambiguous', generation: url };
   const before = calls.length;
   await assert.rejects(service.listThreads(), /ownership is unverified/);
   await assert.rejects(service.deliver(THREAD, 'blocked', null, 'input-three'), /ownership is unverified/);
