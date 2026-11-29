@@ -32,6 +32,7 @@ function fixture(t) {
     recentTurns: async () => ({ data: [state.turn] }),
     isSubscribed: () => state.subscribed,
     prepareDesktopThread: async (id) => { state.opened.push(id); return 'opening'; },
+    confirmedBrowserDesktopLoad: async (_id, since) => state.proof?.notBefore >= since ? state.proof : null,
     releaseBrowserInitializationSubscription: async (id, generation) => {
       state.released.push([id, generation]);
       state.subscribed = false;
@@ -110,11 +111,17 @@ test('waits for the exact failed task, releases only the Bridge subscription, th
   state.thread.status.type = 'notLoaded';
   await init.run();
   assert.deepEqual(state.opened, [THREAD]);
+  assert.equal(read().state, 'open-claimed');
+  state.proof = { generation: 'one', notBefore: 2, attemptId: 'attempt', resumePid: 17, desktopContext: 'context' };
+  await make().run();
   assert.equal(read().state, 'handed-off');
+  assert.equal(read().desktopAttemptId, 'attempt');
   assert.equal(make().observe(EVENT), false);
   await make().run();
   assert.deepEqual(state.opened, [THREAD]);
   assert.equal(state.released.length, 1);
+  assert.equal(make().observe({ ...EVENT, turnId: '01a1af47-0000-7000-8000-000000000003' }), true);
+  assert.equal(read().state, 'pending');
 });
 
 test('ignores old and healthy work, even when the task is already unloaded', async (t) => {
@@ -165,7 +172,7 @@ test('failure recovery does not consume its handoff before the shared coordinato
   assert.deepEqual(state.opened, []);
   codex.prepareDesktopThread = prepare;
   await init.run();
-  assert.equal(read().state, 'handed-off');
+  assert.equal(read().state, 'open-claimed');
   assert.deepEqual(state.opened, [THREAD]);
 });
 
@@ -191,7 +198,7 @@ test('uses one archive and restore when the normal grace is long, then delegates
   assert.deepEqual(state.released, [[THREAD, 'one']]);
   assert.deepEqual(state.archive, [['archive', THREAD], ['unarchive', THREAD]]);
   assert.deepEqual(state.opened, [THREAD]);
-  assert.equal(read().state, 'handed-off');
+  assert.equal(read().state, 'open-claimed');
 });
 
 test('lets the server unload naturally when the configured grace is only a few seconds', async (t) => {
@@ -231,6 +238,33 @@ test('related tasks, goals, terminals, and a newly active turn prevent the archi
   assert.deepEqual(state.opened, []);
 });
 
+test('a released goal task can reconcile a later exact cold load without archiving or starting a turn', async (t) => {
+  const { state, make, read } = fixture(t);
+  state.thread.status.type = 'idle';
+  state.releaseAck = 'unsubscribed';
+  state.goal = { status: 'active', objective: 'preserve this goal', tokensUsed: 8 };
+  const init = make();
+  init.observe(EVENT);
+  state.now = 10;
+  await init.run();
+  assert.equal(read().state, 'released');
+  state.proof = { generation: 'one', notBefore: 9, attemptId: 'older', resumePid: 17, desktopContext: 'old' };
+  await init.run();
+  assert.equal(read().state, 'released');
+  state.proof = { ...state.proof, generation: 'old-generation', notBefore: 11 };
+  await init.run();
+  assert.equal(read().state, 'released');
+  state.proof = { generation: 'one', notBefore: 12, attemptId: 'new', resumePid: 19, desktopContext: 'new-context' };
+  state.turn = { id: '01a1af47-0000-7000-8000-000000000003', status: 'completed', items: [] };
+  await init.run();
+  assert.equal(read().state, 'handed-off');
+  assert.equal(read().desktopAttemptId, 'new');
+  assert.equal(read().desktopResumePid, 19);
+  assert.deepEqual(state.goal, { status: 'active', objective: 'preserve this goal', tokensUsed: 8 });
+  assert.deepEqual(state.archive, []);
+  assert.deepEqual(state.opened, []);
+});
+
 test('uncertain archive or restore leaves a durable fence without another mutation', async (t) => {
   for (const [method, stateName, actions] of [
     ['archiveThread', 'archive-claimed', [['archive', THREAD]]],
@@ -250,6 +284,10 @@ test('uncertain archive or restore leaves a durable fence without another mutati
     await init.run();
     assert.equal(read().state, stateName);
     await make().run();
+    state.generation = 'next-server';
+    assert.equal(make().observe({ ...EVENT, turnId: '01a1af47-0000-7000-8000-000000000009' }), false);
+    await make().run();
+    assert.equal(read().state, stateName);
     assert.deepEqual(state.archive, actions);
     assert.deepEqual(state.opened, []);
   }
@@ -274,5 +312,5 @@ test('reconciles a restored Windows path without resending archive or unarchive'
   await make().run();
   assert.deepEqual(state.archive, [['archive', THREAD], ['unarchive', THREAD]]);
   assert.deepEqual(state.opened, [THREAD]);
-  assert.equal(read().state, 'handed-off');
+  assert.equal(read().state, 'open-claimed');
 });

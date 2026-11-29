@@ -244,6 +244,7 @@ function Start-DesktopOnRuntime {
     }
     Set-RuntimeStateValue -State $RuntimeState -Name 'desktopExecutable' -Value $PackageInfo.DesktopExecutable
     Set-RuntimeStateValue -State $RuntimeState -Name 'desktopProcessIds' -Value @()
+    Set-RuntimeStateValue -State $RuntimeState -Name 'desktopRootStartedAt' -Value @{}
     Set-RuntimeStateValue -State $RuntimeState -Name 'desktopConnectionVerified' -Value $false
     Set-RuntimeStateValue -State $RuntimeState -Name 'desktopBrowserAccessTrial' -Value $false
     Set-RuntimeStateValue -State $RuntimeState -Name 'desktopBrowserAccessCompatibility' -Value $false
@@ -303,6 +304,11 @@ function Start-DesktopOnRuntime {
 
     Set-RuntimeStateValue -State $RuntimeState -Name 'desktopConnectionVerified' -Value $true
     Set-RuntimeStateValue -State $RuntimeState -Name 'mode' -Value 'desktop'
+    $desktopRootStartedAt = @{}
+    foreach ($root in @(Get-CodexDesktopRootProcesses -DesktopExecutable $PackageInfo.DesktopExecutable)) {
+        $desktopRootStartedAt[[string]$root.ProcessId] = ([DateTimeOffset]$root.CreationDate).ToString('o')
+    }
+    Set-RuntimeStateValue -State $RuntimeState -Name 'desktopRootStartedAt' -Value $desktopRootStartedAt
     Set-RuntimeStateValue -State $RuntimeState -Name 'desktopBrowserAccessTrial' -Value ([bool]$DesktopBrowserAccessTrial)
     if ($ExistingDesktopRoots.Count -eq 0) {
         Set-RuntimeStateValue -State $RuntimeState -Name 'desktopBrowserAccessCompatibility' `

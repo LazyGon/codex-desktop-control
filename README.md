@@ -257,17 +257,17 @@ atomic update. This keeps tasks created from Discord visible in the project
 sidebar after a restart without changing their Codex history or runtime
 settings.
 
-For a one-shot repair that waits for the current task to finish, gracefully
-stops the Bridge, closes Desktop, reopens only Desktop on the existing
-app-server, and verifies both the repaired assignment and Bridge reconnection:
+For a one-shot repair that waits for the current task to finish, closes
+Desktop normally, and verifies the repaired assignment on the existing App
+Server:
 
 ```powershell
 Start-Process powershell.exe -WindowStyle Hidden -ArgumentList `
-  '-NoProfile -ExecutionPolicy Bypass -File ".\launcher\Restart-CodexSharedWithProjectRepair.ps1" -WaitForThreadId ACTIVE_THREAD_ID -VerifyThreadId REPAIR_THREAD_ID'
+  '-NoProfile -File ".\launcher\Restart-CodexSharedWithProjectRepair.ps1" -WaitForThreadId ACTIVE_THREAD_ID -VerifyThreadId REPAIR_THREAD_ID'
 ```
 
-The result is written to
-`launcher/state/project-repair-last.json`.
+Each repair writes its result and startup progress under
+`launcher/state/project-repairs/<operation-id>/`.
 
 For Desktop updates, use the official updater or signed Windows package. The
 shared launcher handles the AppServer handoff after Windows registers the new

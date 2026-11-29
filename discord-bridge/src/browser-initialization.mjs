@@ -8,7 +8,7 @@ const LOCAL_SOURCES = new Set(['vscode', 'cli', 'exec', 'appServer']);
 const FINISHED = new Set(['completed', 'failed']);
 const OPEN_STATES = ['handed-off', 'open-claimed', 'dispatched', 'unknown'];
 const ARCHIVE_STATES = ['archive-claimed', 'archived', 'unarchive-claimed', 'restored'];
-const ADVANCE_STATES = ['pending', 'release-claimed', 'released', 'unarchive-claimed', 'restored'];
+const ADVANCE_STATES = ['pending', 'release-claimed', 'released', 'unarchive-claimed', 'restored', 'open-claimed', 'handed-off'];
 const STATES = new Set([...ADVANCE_STATES, ...ARCHIVE_STATES, 'superseded', ...OPEN_STATES]);
 const archivedPath = (value) => typeof value === 'string' && /[\\/]archived_sessions[\\/]/i.test(value);
 export const DESKTOP_PACKAGE_FAMILY = 'OpenAI.Codex_2p2nqsd0c76g0';
@@ -114,10 +114,12 @@ export class BrowserInitialization {
     const generation = this.codex.browserInitializationGeneration?.();
     if (!eligibleBinding(binding) || !generation) return false;
     const existing = this.#read(threadId);
+    // A runtime replacement is not evidence that an archive/restore was safe to repeat.
+    if (existing && ARCHIVE_STATES.includes(existing.state) && existing.state !== 'restored') return false;
+    if (existing && turnId <= existing.turnId) return false;
     if (existing?.generation === generation) {
-      if (OPEN_STATES.includes(existing.state) || ARCHIVE_STATES.includes(existing.state)) return false;
-      // A replayed notification cannot replace more recent work or reset a release claim.
-      if (turnId <= existing.turnId) return false;
+      const completedHandoff = existing.state === 'handed-off' && existing.desktopAttemptId;
+      if ((!completedHandoff && OPEN_STATES.includes(existing.state)) || ARCHIVE_STATES.includes(existing.state)) return false;
     }
     this.#write({ threadId, turnId, itemId: item.id, channelId: binding.channelId, generation,
       observedAt: this.clock() }, 'pending');
@@ -135,7 +137,8 @@ export class BrowserInitialization {
       if (!filename.endsWith('.json') || !UUID.test(threadId)) continue;
       try {
         const record = this.#read(threadId);
-        if (record?.generation !== generation || !ADVANCE_STATES.includes(record.state)) continue;
+        if (record?.generation !== generation || !ADVANCE_STATES.includes(record.state)
+          || (record.state === 'handed-off' && record.desktopAttemptId)) continue;
         if (await this.#advance(record)) return; // One visible navigation per existing sync cycle.
       } catch {
         this.log('browser-init-check-failed', { threadId });
@@ -144,18 +147,24 @@ export class BrowserInitialization {
   }
 
   #sameEpisode(record) {
-    const { threadId, turnId, channelId, generation } = record;
+    const { threadId, turnId, itemId, channelId, generation, observedAt } = record;
     const binding = this.binding(threadId);
     const latest = this.#read(threadId);
     return eligibleBinding(binding) && binding.channelId === channelId
-      && latest?.generation === generation && latest?.turnId === turnId && latest?.state === record.state
+      && latest?.generation === generation && latest?.turnId === turnId && latest?.itemId === itemId
+      && latest?.observedAt === observedAt && latest?.state === record.state
       && this.codex.browserInitializationGeneration() === generation;
   }
 
   async #advance(record) {
     const { threadId, turnId, itemId, generation } = record;
     const stillCurrent = () => this.#sameEpisode(record) && !this.isBusy(threadId);
-    if (!stillCurrent()) return false;
+    if (!this.#sameEpisode(record)) return false;
+    // A current Desktop load can have completed independently of this loop.
+    // Check it before the latest-turn guard, since the user may already have
+    // started and finished another turn after the repair.
+    if (await this.#reconcileDesktopLoad(record)) return false;
+    if (!stillCurrent() || OPEN_STATES.includes(record.state)) return false;
     const canAdvance = (thread) => thread?.id === threadId && thread.ephemeral === false
       && !thread.parentThreadId && LOCAL_SOURCES.has(thread.source)
       && thread.path && !archivedPath(thread.path)
@@ -208,7 +217,19 @@ export class BrowserInitialization {
     if (!this.#sameEpisode(record)) return false;
     const outcome = await this.codex.prepareDesktopThread(record.threadId);
     if (outcome !== 'opening' && outcome !== 'ready') return false;
-    if (this.#sameEpisode(record)) this.#write(record, 'handed-off');
+    if (this.#sameEpisode(record) && await this.#reconcileDesktopLoad(record)) return true;
+    if (outcome === 'opening' && this.#sameEpisode(record)) this.#write(record, 'open-claimed');
+    return outcome === 'opening';
+  }
+
+  async #reconcileDesktopLoad(record) {
+    if (record.state === 'unarchive-claimed') return false;
+    const since = Math.max(record.observedAt ?? Infinity, record.releasedAt ?? 0);
+    if (!Number.isFinite(since)) return false;
+    const proof = await this.codex.confirmedBrowserDesktopLoad?.(record.threadId, since);
+    if (!proof || proof.generation !== record.generation || !this.#sameEpisode(record)) return false;
+    this.#write({ ...record, desktopAttemptId: proof.attemptId, desktopResumePid: proof.resumePid,
+      desktopContext: proof.desktopContext }, 'handed-off');
     return true;
   }
 

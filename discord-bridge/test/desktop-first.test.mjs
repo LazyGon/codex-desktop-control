@@ -42,6 +42,43 @@ test('positive proof requires the exact task, successful local resume, and a fre
   assert.equal(desktopResumeSucceeded(`${line()} hostId=remote`, THREAD, EPOCH), false);
 });
 
+test('only a cold load on the current Computer Use pipe proves recovery across Desktop replacement', async (t) => {
+  const { make, file, logFile, state } = fixture(t);
+  const startup = (ms, id) => `${new Date(ms).toISOString()} info [computer-use-native-pipe] computer-use native pipe startup ready pipePath=fixture-${id} platform=win32\n`;
+  const coordinator = make();
+  fs.appendFileSync(file, startup(EPOCH, 'old'));
+  await coordinator.prepare(THREAD);
+  await setImmediate();
+  state.status = 'idle';
+  fs.appendFileSync(file, `${line()}\n`);
+  await coordinator.reconcile();
+  const earlier = await coordinator.confirmedBrowserLoad(THREAD, EPOCH);
+  assert.equal(earlier.resumePid, 17);
+  assert.equal(await coordinator.confirmedBrowserLoad(THREAD, EPOCH + 1), null);
+
+  state.now += 500;
+  fs.appendFileSync(file, startup(EPOCH + 500, 'rotated'));
+  assert.equal(await coordinator.confirmedBrowserLoad(THREAD, EPOCH), null);
+  state.runtime.desktopPids = [23];
+  assert.equal(await coordinator.confirmedBrowserLoad(THREAD, EPOCH), null);
+  assert.deepEqual(state.opens, [THREAD]);
+
+  state.status = 'notLoaded';
+  fs.writeFileSync(logFile(23), startup(EPOCH + 500, 'new-desktop'));
+  await coordinator.prepare(THREAD);
+  await setImmediate();
+  state.status = 'idle';
+  fs.appendFileSync(logFile(23), `${line(THREAD, EPOCH + 700)}\n`);
+  await coordinator.reconcile();
+  const current = await coordinator.confirmedBrowserLoad(THREAD, EPOCH + 500);
+  assert.equal(current.resumePid, 23);
+  assert.notEqual(current.desktopContext, earlier.desktopContext);
+  assert.notEqual(current.attemptId, earlier.attemptId);
+  assert.deepEqual(state.opens, [THREAD, THREAD]);
+  state.runtime.generation = 'two';
+  assert.equal(await coordinator.confirmedBrowserLoad(THREAD, EPOCH + 500), null);
+});
+
 test('Bridge cannot load or send before the Desktop receipt and shared loaded state', async (t) => {
   const { make, file, logFile, state, metadata } = fixture(t);
   const calls = [];

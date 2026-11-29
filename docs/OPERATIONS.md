@@ -69,17 +69,16 @@ definition owns the key. `codex mcp list` should then show `codex_app` with
 
 For a one-shot offline repair, use
 `launcher\Restart-CodexSharedWithProjectRepair.ps1` from a detached hidden
-PowerShell process. It waits for the named active task to finish before
-stopping anything, revalidates the live Desktop connection and listener owner,
-stops the Bridge through its graceful request, requests a normal Desktop close,
-and keeps the owned app-server alive while Desktop is replaced. If the verified
-Desktop root remains alive after the normal close timeout, the repair terminates
-only that exact root PID after rechecking its executable and command line. It
-then starts the shared launcher in Desktop-only reuse mode and restarts the
-Bridge. `-WaitForThreadId` names the current task that must finish first;
+PowerShell process. It waits for the named task, checks for other active shared
+work, and verifies the live Desktop connection and listener owner before a
+normal Desktop shutdown. After the old Desktop exits, it invokes one hidden
+`Start-CodexShared.ps1 -RetryStep Desktop` worker pinned to the existing App
+Server generation. The progress window can remain open. The Bridge continues
+running and reconnects as needed. `-WaitForThreadId` names the task that must finish first;
 `-VerifyThreadId` names the task whose repaired project assignment must be
-proved after Desktop reattaches. The final result is written to
-`launcher\state\project-repair-last.json`.
+proved after Desktop reattaches. Each operation writes its result and worker
+progress under `launcher\state\project-repairs\<operation-id>\`. Read those
+receipts and live state before considering another operation after a failure.
 
 ## Update Desktop and its shared AppServer
 
@@ -209,9 +208,14 @@ not automatically repeated or reversed. If a direct read proves the same
 task and history are already restored and unloaded, the Bridge can continue
 with the Desktop handoff alone. Verify the actual task state from the shared
 App Server before any manual recovery. After a confirmed load, a
-later cold load may request navigation again. A Desktop load receipt proves the loading
-order; a successful Computer Use call proves browser access. The Bridge does
-not replay the failed turn.
+later cold load may request navigation again. `open-claimed` is pending
+confirmation. `handed-off` with a Desktop attempt ID records a cold load after
+the episode began, with the same shared App Server, a live Desktop PID and a
+matching Computer Use startup identity. A successful Chrome extension read is
+separate evidence of browser access. The App Server only unloads an idle task
+after its last subscriber leaves. Bridge cannot release another client's
+subscription or inject signed Desktop context into an already loaded task.
+The Bridge does not replay the failed turn.
 
 If normal shutdown still leaves Windows reporting `0x80073D02`, an Owner may
 explicitly approve `-AllowTargetApplicationShutdown` for one manual update.

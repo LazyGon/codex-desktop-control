@@ -22,6 +22,8 @@ param(
     [switch]$DesktopBrowserAccessTrial,
 
     [int]$ProgressOwnerProcessId = 0,
+    [int]$ReuseOnlyServerProcessId = 0,
+    [string]$ReuseOnlyServerStartedAt,
 
     [ValidateSet('All', 'Shared', 'Desktop', 'Bridge')]
     [string]$RetryStep = 'All'
@@ -107,7 +109,8 @@ $serverStdoutPath = Join-Path $logRoot "$runStamp-app-server.stdout.log"
 $serverStderrPath = Join-Path $logRoot "$runStamp-app-server.stderr.log"
 $stateFileName = if ($SelfTest) { "selftest-$Port-current.json" } else { 'current.json' }
 $statePath = Join-Path $stateRoot $stateFileName
-$projectSyncResultPath = Join-Path $stateRoot 'project-sync-last.json'
+$projectSyncResultPath = if ($ReuseOnlyServerProcessId -gt 0) { "$ProgressPath.project-sync.json" }
+    else { Join-Path $stateRoot 'project-sync-last.json' }
 $projectSyncBackupRoot = Join-Path $stateRoot 'project-sync-backups'
 
 function Write-LauncherLog {
@@ -599,6 +602,13 @@ if ($DesktopBrowserAccessTrial -and (-not $RuntimeSupervisor -or $InteractiveWor
     throw 'The Desktop browser access trial requires a full runtime supervisor launch.'
 }
 
+if ($ReuseOnlyServerProcessId -lt 0 -or (($ReuseOnlyServerProcessId -gt 0) -ne (-not [string]::IsNullOrWhiteSpace($ReuseOnlyServerStartedAt)))) {
+    throw 'Reuse-only Desktop startup requires both server identity values.'
+}
+if ($ReuseOnlyServerProcessId -gt 0 -and ($RetryStep -ne 'Desktop' -or $InteractiveWorker -or $ServerOnly -or $SelfTest -or $RuntimeSupervisor -or -not $ProgressPath)) {
+    throw 'Reuse-only startup requires a direct Desktop worker with its own progress receipt.'
+}
+
 if ($InteractiveWorker) {
     try { exit (Invoke-InteractiveLauncherWorker) }
     catch {
@@ -615,6 +625,10 @@ try {
         exit 0
     }
     $packageInfo = Get-CodexPackageRuntime -Package (Get-CodexDesktopPackageInfo -RequireBundledRuntime) -CacheRoot $cacheRoot
+    if ($ReuseOnlyServerProcessId -gt 0) {
+        $reuse = Get-ReusableRuntimeState -PackageInfo $packageInfo -PortNumber $Port
+        Assert-CodexDesktopReuseIdentity $reuse $ReuseOnlyServerProcessId $ReuseOnlyServerStartedAt
+    }
     Write-LauncherLog "Launcher started. mode=$modeName port=$Port package=$($packageInfo.Version)"
 
     $nodeExecutable = (Get-Command node.exe -ErrorAction Stop).Source
@@ -636,7 +650,7 @@ try {
     $existingDesktop = [pscustomobject]@{ Handled = $false; ReconnectRoots = @() }
     if (-not $SelfTest) {
         $existingDesktop = Resolve-ExistingDesktopStartup -PackageInfo $packageInfo -PortNumber $Port `
-            -ServerOnly:$ServerOnly -RetryDesktop:($RetryStep -eq 'Desktop') -DesktopBrowserAccessTrial:$DesktopBrowserAccessTrial
+            -ServerOnly:$ServerOnly -RetryDesktop:($RetryStep -eq 'Desktop' -and $ReuseOnlyServerProcessId -eq 0) -DesktopBrowserAccessTrial:$DesktopBrowserAccessTrial
         if ($existingDesktop.Handled) {
             $exitCode = 0
             $startupHandled = $true
@@ -644,6 +658,9 @@ try {
     }
     if (-not $SelfTest -and -not $startupHandled) {
         $reusableRuntime = Get-ReusableRuntimeState -PackageInfo $packageInfo -PortNumber $Port
+        if ($ReuseOnlyServerProcessId -gt 0) {
+            Assert-CodexDesktopReuseIdentity $reusableRuntime $ReuseOnlyServerProcessId $ReuseOnlyServerStartedAt
+        }
         if ($null -ne $reusableRuntime) {
             if ($DesktopBrowserAccessTrial) { throw 'Another App Server is still running. The trial was not applied.' }
             Write-LauncherLog "Reusing healthy owned app-server. pid=$($reusableRuntime.serverProcessId)"

@@ -1,3 +1,26 @@
+function Assert-CodexDesktopReuseIdentity {
+    param($Runtime, [int]$ServerProcessId, [string]$ServerStartedAt)
+    if ($null -eq $Runtime -or [int]$Runtime.serverProcessId -ne $ServerProcessId -or
+        ([DateTimeOffset]$Runtime.startedAt) -ne ([DateTimeOffset]$ServerStartedAt)) {
+        throw 'The specified shared App Server generation is no longer available for Desktop reuse.'
+    }
+}
+
+function New-CodexDesktopRetryStartInfo {
+    param([string]$PowerShellPath, [string]$LauncherRoot, [int]$PortNumber, [int]$ServerProcessId,
+        [string]$ServerStartedAt, [string]$ProgressPath, [int]$ConnectionStallSeconds = 0)
+    $launcher = Join-Path $LauncherRoot 'Start-CodexShared.ps1'
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $PowerShellPath
+    $info.Arguments = '-NoLogo -NoProfile -NonInteractive -File "{0}" -NoDialogs -NoSound -RetryStep Desktop -Port {1} -ProgressPath "{2}" -DesktopConnectionStallSeconds {3} -ReuseOnlyServerProcessId {4} -ReuseOnlyServerStartedAt "{5}"' -f `
+        $launcher, $PortNumber, $ProgressPath, $ConnectionStallSeconds, $ServerProcessId, $ServerStartedAt
+    $info.WorkingDirectory = $LauncherRoot
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.WindowStyle = [Diagnostics.ProcessWindowStyle]::Hidden
+    return $info
+}
+
 function New-CodexDesktopStartInfo {
     param(
         [Parameter(Mandatory)][string]$DesktopExecutable,

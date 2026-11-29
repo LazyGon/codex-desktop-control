@@ -94,7 +94,7 @@ function Write-LauncherLog { }
 function Invoke-DesktopProjectSync { }
 function Assert-LauncherNotCancelled { }
 function Set-UserWebSocketEnvironment { }
-function Get-CodexDesktopRootProcesses { [pscustomobject]@{ProcessId=101} }
+function Get-CodexDesktopRootProcesses { [pscustomobject]@{ProcessId=101;CreationDate=[DateTimeOffset]'2026-11-29T05:00:00Z'} }
 function Get-CodexDesktopProcessIds { 101 }
 function Wait-DesktopSharedConnection { $true }
 function New-CodexDesktopStartInfo { $script:fixtureStartInfo }
@@ -105,14 +105,14 @@ $results = @(foreach ($version in @('99.1.2.3', '26.1103.4239.0')) {
     $state = @{websocketUrl='ws://127.0.0.1:8798';serverProcessId=$PID}
     $package = [pscustomobject]@{DesktopExecutable=${quotePowerShell(windowsPowerShell())};ApplicationUserModelId='fixture';Version=$version}
     $result = Start-DesktopOnRuntime -PackageInfo $package -RuntimeState $state -PortNumber 8798
-    @{connected=$result.RuntimeState.desktopConnectionVerified;compatibility=$result.RuntimeState.desktopBrowserAccessCompatibility;desktopIds=@($result.DesktopProcessIds)}
+    @{connected=$result.RuntimeState.desktopConnectionVerified;compatibility=$result.RuntimeState.desktopBrowserAccessCompatibility;desktopIds=@($result.DesktopProcessIds);rootStarted=$result.RuntimeState.desktopRootStartedAt['101']}
 })
 ConvertTo-Json -InputObject $results -Depth 4 -Compress
 `;
     const output = execFileSync(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', encodedPowerShell(script)], { encoding: 'utf8' });
     assert.deepEqual(JSON.parse(output.trim()), [
-      { connected: true, compatibility: true, desktopIds: [101] },
-      { connected: true, compatibility: true, desktopIds: [101] },
+      { connected: true, compatibility: true, desktopIds: [101], rootStarted: '2026-11-29T05:00:00.0000000+00:00' },
+      { connected: true, compatibility: true, desktopIds: [101], rootStarted: '2026-11-29T05:00:00.0000000+00:00' },
     ], shell);
   }
 });

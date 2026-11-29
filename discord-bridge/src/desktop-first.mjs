@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { atomicWriteJson } from './util.mjs';
 
 const THREAD_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -40,9 +40,22 @@ function daysFor(...times) {
   return days;
 }
 
-export function desktopResumeLogs(runtime, now = Date.now()) {
+function logDays(startedAt, now, includeHistory) {
+  const days = daysFor(startedAt, now);
+  const start = new Date(startedAt);
+  if (includeHistory && Number.isFinite(start.getTime())) {
+    start.setUTCHours(0, 0, 0, 0);
+    for (const day = new Date(start); day.getTime() <= now; day.setUTCDate(day.getUTCDate() + 1)) {
+      for (const name of daysFor(day)) days.add(name);
+    }
+  }
+  return days;
+}
+
+export function desktopResumeLogs(runtime, now = Date.now(), { includeHistory = false } = {}) {
   const files = new Map();
-  for (const root of runtime.logRoots) for (const day of daysFor(runtime.startedAt, now)) {
+  const days = logDays(runtime.startedAt, now, includeHistory);
+  for (const root of runtime.logRoots) for (const day of days) {
     const directory = path.join(root, day);
     let entries;
     try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
@@ -51,12 +64,37 @@ export function desktopResumeLogs(runtime, now = Date.now()) {
       const pid = /^codex-desktop-[a-f0-9-]+-(\d+)-t0-[^/\\]+\.log$/.exec(entry.name)?.[1];
       if (!entry.isFile() || !runtime.desktopPids.includes(Number(pid))) continue;
       const file = path.join(directory, entry.name);
-      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      let fd;
+      let stat;
+      try {
+        // Windows directory metadata can lag while Desktop holds the log open.
+        fd = fs.openSync(file, 'r');
+        stat = fs.fstatSync(fd);
+      } catch (error) {
+        if (error.code !== 'ENOENT') throw error;
+      } finally { if (fd !== undefined) fs.closeSync(fd); }
       if (!stat?.isFile()) continue;
       files.set(file, { pid: Number(pid), size: stat.size, identity: `${stat.dev}:${stat.ino}:${stat.birthtimeMs}` });
     }
   }
   return files;
+}
+
+const COMPUTER_USE_READY = /^(\S+) info \[computer-use-native-pipe\] computer-use native pipe startup ready pipePath=(\S+) platform=win32\s*$/gm;
+
+function lastComputerUseStartup(file, pid) {
+  const contents = fs.readFileSync(file, 'utf8');
+  let last = null;
+  const complete = contents.slice(0, contents.lastIndexOf('\n') + 1);
+  for (const [, time, pipe] of complete.matchAll(COMPUTER_USE_READY)) {
+    const startedAt = Date.parse(time);
+    if (!Number.isFinite(startedAt) || (last && last.startedAt > startedAt)) continue;
+    // Keep only an identity; the pipe address is never written to a receipt.
+    const context = createHash('sha256').update(JSON.stringify([pid, time, pipe])).digest('hex');
+    if (last?.startedAt === startedAt && last.context !== context) return { ambiguous: true, startedAt };
+    last = { startedAt, context };
+  }
+  return last;
 }
 
 async function readResume(file, start, size, threadId, notBefore) {
@@ -82,6 +120,7 @@ export class DesktopFirst {
   #dispatch = null;
   #waiting = new Set();
   #scannedGeneration = null;
+  #nativeLogs = new Map();
 
   constructor({ directory, runtime, readThread, prepareNavigation, log = () => {}, clock = Date.now }) {
     Object.assign(this, { directory, runtime, readThread, prepareNavigation, log, clock });
@@ -126,6 +165,48 @@ export class DesktopFirst {
   isWaiting(threadId, generation) {
     const record = this.#read(threadId);
     return record?.generation === generation && record.phase === 'waiting';
+  }
+
+  async confirmedBrowserLoad(threadId, notBefore) {
+    if (!THREAD_ID.test(threadId) || !Number.isFinite(notBefore)) return null;
+    const runtime = this.runtime();
+    const record = this.#read(threadId);
+    if (!runtime || record?.generation !== runtime.generation || record.phase !== 'confirmed'
+      || record.transport !== DESKTOP_MCP || record.notBefore < notBefore
+      || !runtime.desktopPids.includes(record.resumePid)) return null;
+    const thread = await this.readThread(threadId);
+    const current = this.runtime();
+    if (thread?.id !== threadId || !LOADED.has(thread.status?.type)
+      || thread.ephemeral !== false || thread.parentThreadId || !LOCAL_SOURCES.has(thread.source)
+      || !thread.path || /[\\/]archived_sessions[\\/]/i.test(thread.path)
+      || current?.generation !== record.generation || !current.desktopPids.includes(record.resumePid)) return null;
+    const fresh = this.#read(threadId);
+    if (fresh?.attemptId !== record.attemptId || fresh.phase !== 'confirmed') return null;
+    const startup = this.#computerUseStartup(current, record.resumePid);
+    if (!startup || startup.ambiguous || startup.startedAt > record.notBefore) return null;
+    const live = this.runtime();
+    if (live?.generation !== record.generation || !live.desktopPids.includes(record.resumePid)) return null;
+    return { generation: record.generation, attemptId: record.attemptId,
+      resumePid: record.resumePid, desktopContext: startup.context };
+  }
+
+  #computerUseStartup(runtime, pid) {
+    const desktopStart = new Date(runtime.desktopRootStartedAt?.[pid] ?? runtime.startedAt).getTime();
+    if (!Number.isFinite(desktopStart)) return null;
+    const files = desktopResumeLogs({ ...runtime, startedAt: desktopStart, desktopPids: [pid] }, this.clock(), { includeHistory: true });
+    let latest = null;
+    for (const [file, { size, identity }] of files) {
+      let cached = this.#nativeLogs.get(file);
+      if (cached?.size !== size || cached.identity !== identity) {
+        cached = { size, identity, startup: lastComputerUseStartup(file, pid) };
+        this.#nativeLogs.set(file, cached);
+      }
+      const startup = cached.startup;
+      if (!startup || startup.startedAt < desktopStart) continue;
+      if (!latest || latest.startedAt < startup.startedAt) latest = startup;
+      else if (latest.startedAt === startup.startedAt && latest.context !== startup.context) return null;
+    }
+    return latest;
   }
 
   #read(threadId) {

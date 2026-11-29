@@ -8,11 +8,13 @@ param(
     [ValidatePattern('^[0-9a-f-]{36}$')]
     [string]$VerifyThreadId,
 
-    [ValidateRange(30, 1800)]
-    [int]$TurnTimeoutSeconds = 600,
+    [guid]$OperationId = [guid]::NewGuid(),
 
-    [ValidateRange(30, 300)]
-    [int]$RestartTimeoutSeconds = 120,
+    [ValidateRange(0, 2147483647)]
+    [int]$TurnTimeoutSeconds = 0,
+
+    [ValidateRange(0, 2147483647)]
+    [int]$RestartTimeoutSeconds = 0,
 
     [switch]$SkipTurnWait
 )
@@ -21,17 +23,18 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $launcherRoot = $PSScriptRoot
+. (Join-Path $launcherRoot 'CodexDesktopStartup.ps1')
+. (Join-Path $launcherRoot 'CodexDesktopShutdown.ps1')
+. (Join-Path $launcherRoot 'CodexRuntimeHandoff.ps1')
 $repositoryRoot = Split-Path -Parent $launcherRoot
 $runtimeStatePath = Join-Path $launcherRoot 'state\current.json'
-$syncResultPath = Join-Path $launcherRoot 'state\project-sync-last.json'
-$maintenanceResultPath = Join-Path $launcherRoot 'state\project-repair-last.json'
-$maintenanceLogPath = Join-Path $launcherRoot 'logs\project-repair-last.log'
-$launcherExecutable = Join-Path $launcherRoot 'CodexSharedLauncher.exe'
-$bridgeStopScript = Join-Path $repositoryRoot 'discord-bridge\Stop-DiscordBridge.ps1'
-$bridgeStartScript = Join-Path $repositoryRoot 'discord-bridge\Start-DiscordBridge.ps1'
-$bridgeStatusScript = Join-Path $repositoryRoot 'discord-bridge\Get-DiscordBridgeStatus.ps1'
+$operationsRoot = Join-Path $launcherRoot 'state\project-repairs'
+$operationRoot = Join-Path $operationsRoot $OperationId.ToString()
+$progressPath = Join-Path $operationRoot 'desktop-progress.json'
+$syncResultPath = "$progressPath.project-sync.json"
+$maintenanceResultPath = Join-Path $operationRoot 'result.json'
+$maintenanceLogPath = Join-Path $operationRoot 'repair.log'
 $threadStatusScript = Join-Path $launcherRoot 'read-thread-status.mjs'
-$bridgeWasStopped = $false
 
 function Write-MaintenanceLog {
     param([Parameter(Mandatory)][string]$Message)
@@ -43,9 +46,7 @@ function Write-MaintenanceLog {
 function Write-MaintenanceResult {
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Result)
 
-    $temporaryPath = "$maintenanceResultPath.$PID.tmp"
-    $Result | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporaryPath -Encoding UTF8
-    Move-Item -LiteralPath $temporaryPath -Destination $maintenanceResultPath -Force
+    Write-CodexHandoffJson $maintenanceResultPath $Result
 }
 
 function Get-DesktopProcesses {
@@ -79,21 +80,9 @@ function Test-ReadyEndpoint {
     }
 }
 
-function Start-BridgeHidden {
-    $scheduledTask = Get-ScheduledTask -TaskName 'Codex Discord Remote' -ErrorAction SilentlyContinue
-    if ($null -ne $scheduledTask) {
-        Start-ScheduledTask -TaskName 'Codex Discord Remote'
-        return
-    }
-
-    $powerShellExecutable = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arguments = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$bridgeStartScript`""
-    Start-Process -FilePath $powerShellExecutable -ArgumentList $arguments -WindowStyle Hidden | Out-Null
-}
-
 function Wait-ForCurrentTurn {
     $nodeExecutable = (Get-Command node.exe -ErrorAction Stop).Source
-    $deadline = [DateTimeOffset]::Now.AddSeconds($TurnTimeoutSeconds)
+    $deadline = if ($TurnTimeoutSeconds) { [DateTimeOffset]::Now.AddSeconds($TurnTimeoutSeconds) } else { [DateTimeOffset]::MaxValue }
     while ([DateTimeOffset]::Now -lt $deadline) {
         $runtimeState = Get-Content -LiteralPath $runtimeStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
         $snapshotText = @(
@@ -104,9 +93,8 @@ function Wait-ForCurrentTurn {
         if ($LASTEXITCODE -eq 0) {
             try {
                 $snapshot = ($snapshotText -join [Environment]::NewLine) | ConvertFrom-Json
-                if ($snapshot.status -ne 'active') {
+                if ($snapshot.id -eq $WaitForThreadId -and $snapshot.status -in @('idle','notLoaded','systemError')) {
                     Write-MaintenanceLog "Target turn completed. threadId=$WaitForThreadId status=$($snapshot.status)"
-                    Start-Sleep -Seconds 5
                     return
                 }
             }
@@ -124,7 +112,8 @@ function Assert-CurrentDesktopConnection {
         throw "Shared launcher state is missing: $runtimeStatePath"
     }
     $state = Get-Content -LiteralPath $runtimeStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($state.websocketUrl -ne 'ws://127.0.0.1:8798') {
+    if ($state.websocketUrl -ne 'ws://127.0.0.1:8798' -or
+        $state.readyUrl -ne 'http://127.0.0.1:8798/readyz') {
         throw "Unexpected app-server endpoint: $($state.websocketUrl)"
     }
     if ($state.desktopConnectionVerified -ne $true) {
@@ -133,10 +122,10 @@ function Assert-CurrentDesktopConnection {
     if (-not (Test-ReadyEndpoint -ReadyUrl $state.readyUrl)) {
         throw "The current app-server is not ready: $($state.readyUrl)"
     }
-    $listener = Get-NetTCPConnection -LocalPort 8798 -State Listen -ErrorAction Stop |
-        Select-Object -First 1
-    if ([int]$listener.OwningProcess -ne [int]$state.serverProcessId) {
-        throw "Port 8798 is owned by PID $($listener.OwningProcess), not recorded PID $($state.serverProcessId)."
+    $listeners = @(Get-NetTCPConnection -LocalPort 8798 -State Listen -ErrorAction Stop)
+    if ($listeners.Count -ne 1 -or $listeners[0].LocalAddress -ne '127.0.0.1' -or
+        [int]$listeners[0].OwningProcess -ne [int]$state.serverProcessId) {
+        throw 'The recorded shared App Server does not own the exact loopback listener.'
     }
     $serverProcess = Get-CimInstance Win32_Process -Filter "ProcessId=$($state.serverProcessId)"
     if ($null -eq $serverProcess -or $serverProcess.ExecutablePath -ne $state.serverExecutable) {
@@ -146,134 +135,50 @@ function Assert-CurrentDesktopConnection {
     if ($desktopRoots.Count -eq 0) {
         throw 'No current Codex Desktop root process was found.'
     }
+    $desktopPeers = @(Get-NetTCPConnection -RemotePort 8798 -State Established -ErrorAction SilentlyContinue |
+        Where-Object { $_.RemoteAddress -eq '127.0.0.1' -and $_.OwningProcess -in $state.desktopProcessIds })
+    if (-not $desktopPeers.Count) { throw 'There is no live shared socket for the recorded Desktop.' }
     [pscustomobject]@{
         State = $state
         DesktopRoots = $desktopRoots
     }
 }
 
-function Request-DesktopClose {
-    param([Parameter(Mandatory)][string]$DesktopExecutable)
-
-    $roots = @(Get-DesktopRootProcesses -DesktopExecutable $DesktopExecutable)
-    $requested = 0
-    foreach ($root in $roots) {
-        $process = Get-Process -Id $root.ProcessId -ErrorAction SilentlyContinue
-        if ($null -ne $process -and $process.MainWindowHandle -ne [IntPtr]::Zero) {
-            if ($process.CloseMainWindow()) {
-                $requested += 1
-                Write-MaintenanceLog "Desktop close requested. pid=$($root.ProcessId)"
-            }
-        }
+function Get-OwnedRepairDesktop {
+    param($Current)
+    if ($Current.DesktopRoots.Count -ne 1) { throw 'Exactly one Desktop root must be recorded.' }
+    $root = $Current.DesktopRoots[0]
+    $desktop = Get-Process -Id $root.ProcessId -ErrorAction Stop
+    $null = $desktop.Handle
+    $owner = Invoke-CimMethod -InputObject $root -MethodName GetOwnerSid
+    if ($root.ProcessId -notin $Current.State.desktopProcessIds -or
+        $owner.ReturnValue -ne 0 -or $owner.Sid -ne [Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
+        $desktop.SessionId -ne (Get-Process -Id $PID).SessionId -or $desktop.Path -ne $Current.State.desktopExecutable) {
+        $desktop.Dispose()
+        throw 'The recorded Desktop root identity or Windows owner changed.'
     }
-    if ($requested -eq 0) {
-        throw 'Codex Desktop had no closeable main window. No process termination was attempted.'
-    }
-
-    $deadline = [DateTimeOffset]::Now.AddSeconds(15)
-    while ([DateTimeOffset]::Now -lt $deadline) {
-        if (@(Get-DesktopRootProcesses -DesktopExecutable $DesktopExecutable).Count -eq 0) {
-            Write-MaintenanceLog 'Codex Desktop exited normally.'
-            return
-        }
-        Start-Sleep -Milliseconds 500
-    }
-
-    $remainingRoots = @(Get-DesktopRootProcesses -DesktopExecutable $DesktopExecutable)
-    foreach ($root in $remainingRoots) {
-        $liveRoot = Get-CimInstance Win32_Process -Filter "ProcessId=$($root.ProcessId)" -ErrorAction Stop
-        if (
-            $null -eq $liveRoot -or
-            $liveRoot.ExecutablePath -ne $DesktopExecutable -or
-            $liveRoot.CommandLine -match '(?:^|\s)--type='
-        ) {
-            throw "Desktop-only termination safety check failed for PID $($root.ProcessId)."
-        }
-    }
-
-    Write-MaintenanceLog (
-        'Desktop remained alive after the normal close request; applying the verified Desktop-only termination fallback. ' +
-        "pid=$($remainingRoots.ProcessId -join ',')"
-    )
-    foreach ($root in $remainingRoots) {
-        Stop-Process -Id $root.ProcessId -Force -ErrorAction Stop
-    }
-
-    $terminationDeadline = [DateTimeOffset]::Now.AddSeconds(8)
-    while ([DateTimeOffset]::Now -lt $terminationDeadline) {
-        if (@(Get-DesktopRootProcesses -DesktopExecutable $DesktopExecutable).Count -eq 0) {
-            Write-MaintenanceLog 'Verified Codex Desktop root process termination completed.'
-            return
-        }
-        Start-Sleep -Milliseconds 250
-    }
-    throw 'Verified Codex Desktop root processes did not terminate within 8 seconds.'
+    return $desktop
 }
 
-function Wait-ForReattachedDesktop {
-    param(
-        [Parameter(Mandatory)][int]$ExistingServerProcessId,
-        [Parameter(Mandatory)][int[]]$PreviousDesktopRootProcessIds
-    )
-
-    $deadline = [DateTimeOffset]::Now.AddSeconds($RestartTimeoutSeconds)
-    while ([DateTimeOffset]::Now -lt $deadline) {
-        if (Test-Path -LiteralPath $runtimeStatePath -PathType Leaf) {
-            try {
-                $state = Get-Content -LiteralPath $runtimeStatePath -Raw -Encoding UTF8 | ConvertFrom-Json
-                $currentRoots = @(Get-DesktopRootProcesses -DesktopExecutable $state.desktopExecutable)
-                $currentRootIds = @($currentRoots | ForEach-Object { [int]$_.ProcessId })
-                $recordedDesktopIds = @($state.desktopProcessIds | ForEach-Object { [int]$_ })
-                $hasNewRoot = @(
-                    $currentRootIds | Where-Object { $PreviousDesktopRootProcessIds -notcontains $_ }
-                ).Count -gt 0
-                $hasRecordedRoot = @(
-                    $currentRootIds | Where-Object { $recordedDesktopIds -contains $_ }
-                ).Count -gt 0
-                if (
-                    [int]$state.serverProcessId -eq $ExistingServerProcessId -and
-                    $state.desktopConnectionVerified -eq $true -and
-                    (Test-ReadyEndpoint -ReadyUrl $state.readyUrl) -and
-                    $hasNewRoot -and
-                    $hasRecordedRoot
-                ) {
-                    Write-MaintenanceLog (
-                        "Desktop reattached to existing app-server. serverPid=$($state.serverProcessId) " +
-                        "desktopPid=$($currentRootIds -join ',')"
-                    )
-                    return $state
-                }
-            }
-            catch {
-                # The launcher writes runtime state atomically; retry transient read errors.
-            }
-        }
-        Start-Sleep -Milliseconds 500
-    }
-    throw "Codex Desktop did not reattach to the existing app-server within $RestartTimeoutSeconds seconds."
+function Assert-NoActiveRepairThreads {
+    param([string]$Endpoint)
+    $node = (Get-Command node.exe -ErrorAction Stop).Source
+    $null = & $node $threadStatusScript --endpoint $Endpoint --thread $WaitForThreadId --require-idle-threads
+    if ($LASTEXITCODE -ne 0) { throw 'Could not confirm that the shared tasks are idle. No Desktop close was sent.' }
 }
 
-function Wait-ForBridge {
-    $deadline = [DateTimeOffset]::Now.AddSeconds(60)
-    while ([DateTimeOffset]::Now -lt $deadline) {
-        try {
-            $status = (& $bridgeStatusScript -Json | ConvertFrom-Json)
-            if (
-                $status.ProcessAlive -eq $true -and
-                $status.DiscordReady -eq $true -and
-                $status.CodexConnected -eq $true -and
-                $status.AppServerReady -eq $true
-            ) {
-                Write-MaintenanceLog "Discord Bridge verified. pid=$($status.Pid)"
-                return $status
-            }
-        }
-        catch {
-            # Retry while the Bridge initializes.
-        }
-        Start-Sleep -Seconds 1
+function Wait-ForNormalDesktopExit {
+    param([Diagnostics.Process]$Desktop)
+    if ($RestartTimeoutSeconds -eq 0) {
+        $Desktop.WaitForExit()
+        return
     }
-    throw 'Discord Bridge did not return to a fully connected state within 60 seconds.'
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $Desktop.WaitForExit(250)) {
+        if ($elapsed.Elapsed.TotalSeconds -ge $RestartTimeoutSeconds) {
+            throw 'Desktop is still running at the supplied observation deadline.'
+        }
+    }
 }
 
 function Assert-RepairedAssignment {
@@ -310,100 +215,104 @@ function Assert-RepairedAssignment {
     $verification.verifiedThread
 }
 
-New-Item -ItemType Directory -Path (Split-Path -Parent $maintenanceLogPath) -Force | Out-Null
-New-Item -ItemType Directory -Path (Split-Path -Parent $maintenanceResultPath) -Force | Out-Null
-Remove-Item -LiteralPath $maintenanceResultPath -Force -ErrorAction SilentlyContinue
-Set-Content -LiteralPath $maintenanceLogPath -Value '' -Encoding UTF8
-Write-MaintenanceLog "Project repair orchestration started. waitThreadId=$WaitForThreadId verifyThreadId=$VerifyThreadId"
-
+$mutex = [Threading.Mutex]::new($false, 'Local\CodexSharedDesktopProjectRepair-8798')
+$locked = $false
+$desktop = $null
+$worker = $null
+$result = $null
 try {
-    if ($SkipTurnWait) {
-        Write-MaintenanceLog 'Current-turn wait explicitly skipped for an attached live repair.'
+    try { $locked = $mutex.WaitOne(0) }
+    catch [Threading.AbandonedMutexException] {
+        $locked = $true
+        throw 'A previous repair ended without releasing its mutex. Reconcile its receipt before another launch.'
     }
-    else {
-        Wait-ForCurrentTurn
-    }
-    $current = Assert-CurrentDesktopConnection
-    Write-MaintenanceLog "Current Desktop connection verified. serverPid=$($current.State.serverProcessId)"
-    $previousDesktopRootProcessIds = @(
-        $current.DesktopRoots | ForEach-Object { [int]$_.ProcessId }
-    )
-
-    & $bridgeStopScript -TimeoutSeconds 30 | ForEach-Object { Write-MaintenanceLog $_ }
-    $bridgeWasStopped = $true
-
-    Request-DesktopClose -DesktopExecutable $current.State.desktopExecutable
-
-    Start-Process -FilePath $launcherExecutable -WindowStyle Hidden | Out-Null
-    Write-MaintenanceLog 'Desktop-only launch on the existing app-server requested.'
-    $restartedState = Wait-ForReattachedDesktop `
-        -ExistingServerProcessId ([int]$current.State.serverProcessId) `
-        -PreviousDesktopRootProcessIds $previousDesktopRootProcessIds
-
-    if (-not (Test-Path -LiteralPath $syncResultPath -PathType Leaf)) {
-        throw "Project sync result is missing: $syncResultPath"
-    }
-    $syncResult = Get-Content -LiteralPath $syncResultPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($syncResult.ok -ne $true) {
-        throw "Project sync did not succeed: $($syncResult.error)"
-    }
-    $assignment = Assert-RepairedAssignment `
-        -ThreadId $VerifyThreadId `
-        -WebSocketUrl $restartedState.websocketUrl
-
-    Start-BridgeHidden
-    $bridgeStatus = Wait-ForBridge
-    $bridgeWasStopped = $false
-
+    if (-not $locked) { throw 'A Desktop project repair already owns this session.' }
+    New-Item -ItemType Directory -Path $operationsRoot -Force | Out-Null
+    New-Item -ItemType Directory -Path $operationRoot | Out-Null
     $result = [ordered]@{
-        ok = $true
-        waitThreadId = $WaitForThreadId
-        verifiedThreadId = $assignment.threadId
-        projectId = $assignment.projectId
-        projectName = $assignment.projectName
-        cwd = $assignment.cwd
-        serverProcessId = [int]$restartedState.serverProcessId
-        desktopConnectionVerified = $restartedState.desktopConnectionVerified
-        bridgeProcessId = [int]$bridgeStatus.Pid
-        bridgeConnected = $bridgeStatus.CodexConnected
-        sync = $syncResult
-        completedAt = [DateTimeOffset]::Now.ToString('o')
-        logPath = $maintenanceLogPath
+        operationId = $OperationId.ToString(); phase = 'prepared'; ok = $false
+        waitThreadId = $WaitForThreadId; verifyThreadId = $VerifyThreadId
+        logPath = $maintenanceLogPath; progressPath = $progressPath
     }
-    Write-MaintenanceResult -Result $result
-    Write-MaintenanceLog 'Project repair orchestration completed successfully.'
+    Write-MaintenanceResult $result
+    $initial = Assert-CurrentDesktopConnection
+    if (-not $SkipTurnWait) { Wait-ForCurrentTurn }
+    $current = Assert-CurrentDesktopConnection
+    $serverId = [int]$initial.State.serverProcessId
+    $startedAt = ([DateTimeOffset]$initial.State.startedAt).ToString('o')
+    Assert-CodexDesktopReuseIdentity $current.State $serverId $startedAt
+    $desktop = Get-OwnedRepairDesktop $current
+    $desktopStartedAt = $desktop.StartTime.ToUniversalTime()
+    $shell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $info = New-CodexDesktopRetryStartInfo $shell $launcherRoot 8798 $serverId $startedAt $progressPath $RestartTimeoutSeconds
+    Assert-CodexDesktopReuseIdentity (Read-CodexHandoffJson $runtimeStatePath) $serverId $startedAt
+    Assert-NoActiveRepairThreads $current.State.websocketUrl
+
+    $result.serverProcessId = $serverId
+    $result.serverStartedAt = $startedAt
+    $result.oldDesktopPid = $desktop.Id
+    $result.oldDesktopStartFileTime = $desktopStartedAt.ToFileTimeUtc().ToString()
+    $result.phase = 'desktop-close-claimed'
+    Write-MaintenanceResult $result
+    Write-MaintenanceLog "Normal Desktop shutdown requested. pid=$($desktop.Id)"
+    $normalClose = @{
+        ProcessId = $desktop.Id
+        ExpectedExecutable = $current.State.desktopExecutable
+        ExpectedStartTimeUtc = $desktopStartedAt.ToString('o')
+        Execute = $true
+    }
+    $shutdown = Invoke-CodexDesktopNormalShutdown @normalClose
+    if (-not $shutdown.ShutdownRequested -or $shutdown.ReturnCode -ne 0) {
+        throw "Desktop normal shutdown was not confirmed. code=$($shutdown.ReturnCode)"
+    }
+    Wait-ForNormalDesktopExit $desktop
+
+    $result.phase = 'desktop-start-claimed'
+    Write-MaintenanceResult $result
+    $worker = [Diagnostics.Process]::Start($info)
+    if ($null -eq $worker) { throw 'Desktop retry worker start could not be confirmed.' }
+    $result.workerPid = $worker.Id
+    $result.phase = 'desktop-started'
+    Write-MaintenanceResult $result
+    Write-MaintenanceLog "Desktop retry worker started. pid=$($worker.Id)"
+    $worker.WaitForExit()
+    if ($worker.ExitCode -ne 0) { throw "Desktop retry worker returned $($worker.ExitCode). See $progressPath." }
+    $progress = Read-CodexHandoffJson $progressPath
+    if ($null -eq $progress -or $progress.phase -ne 'ready' -or $progress.supervisorProcessId -ne $worker.Id) {
+        throw 'The Desktop retry worker did not prove reattachment.'
+    }
+    $restarted = Assert-CurrentDesktopConnection
+    Assert-CodexDesktopReuseIdentity $restarted.State $serverId $startedAt
+    $newDesktop = Get-OwnedRepairDesktop $restarted
+    try {
+        if ($newDesktop.StartTime.ToUniversalTime() -le $desktopStartedAt) { throw 'The observed Desktop is not a successor.' }
+        $result.newDesktopPid = $newDesktop.Id
+    }
+    finally { $newDesktop.Dispose() }
+    $syncResult = Read-CodexHandoffJson $syncResultPath
+    if ($null -eq $syncResult -or $syncResult.ok -ne $true) { throw 'This Desktop worker did not prove project synchronization.' }
+    $assignment = Assert-RepairedAssignment -ThreadId $VerifyThreadId -WebSocketUrl $restarted.State.websocketUrl
+    if ($assignment.threadId -ne $VerifyThreadId) { throw 'Verified assignment identity mismatch.' }
+    $result.assignment = $assignment
+    $result.desktopConnectionVerified = $true
+    $result.phase = 'completed'
+    $result.ok = $true
+    $result.completedAt = [DateTimeOffset]::Now.ToString('o')
+    Write-MaintenanceResult $result
+    [pscustomobject]@{ OperationId = $OperationId; ResultPath = $maintenanceResultPath; Ok = $true }
 }
 catch {
-    $message = $_.Exception.Message
-    Write-MaintenanceLog "ERROR $message"
-    if ($bridgeWasStopped) {
-        try {
-            Start-BridgeHidden
-            Write-MaintenanceLog 'Bridge restart requested during failure recovery.'
-        }
-        catch {
-            Write-MaintenanceLog "Unable to restart Bridge during failure recovery: $($_.Exception.Message)"
-        }
+    if ($null -ne $result) {
+        $result.error = $_.Exception.Message
+        $result.completedAt = [DateTimeOffset]::Now.ToString('o')
+        Write-MaintenanceResult $result
+        Write-MaintenanceLog "ERROR $($result.error)"
     }
-    Write-MaintenanceResult -Result ([ordered]@{
-        ok = $false
-        waitThreadId = $WaitForThreadId
-        verifyThreadId = $VerifyThreadId
-        error = $message
-        completedAt = [DateTimeOffset]::Now.ToString('o')
-        logPath = $maintenanceLogPath
-    })
-    try {
-        $shell = New-Object -ComObject WScript.Shell
-        [void]$shell.Popup(
-            "Codex project repair failed.`n`n$message`n`nLog:`n$maintenanceLogPath",
-            60,
-            'Codex Shared Server',
-            16
-        )
-    }
-    catch {
-        # The result and log files remain authoritative.
-    }
-    exit 1
+    throw
+}
+finally {
+    if ($null -ne $desktop) { $desktop.Dispose() }
+    if ($null -ne $worker) { $worker.Dispose() }
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
 }

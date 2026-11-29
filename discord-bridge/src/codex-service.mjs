@@ -278,6 +278,7 @@ export class CodexService extends EventEmitter {
     return {
       generation: owner.generation,
       desktopPids: state.desktopProcessIds.filter(processIsAlive),
+      desktopRootStartedAt: state.desktopRootStartedAt,
       startedAt: state.startedAt,
       logRoots: local ? [
         path.join(local, 'Codex', 'Logs'),
@@ -289,6 +290,10 @@ export class CodexService extends EventEmitter {
   prepareDesktopThread(threadId) {
     if (this.#requireClient()?.state === 'absent') return 'shared-server';
     return this.desktopFirst?.prepare(threadId);
+  }
+
+  confirmedBrowserDesktopLoad(threadId, notBefore) {
+    return this.desktopFirst?.confirmedBrowserLoad(threadId, notBefore);
   }
 
   reconcileDesktopThreads() {

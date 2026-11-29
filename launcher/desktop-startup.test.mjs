@@ -12,6 +12,32 @@ test('Desktop receives an explicit endpoint without Explorer or permanent settin
  const value=JSON.parse(run("$env:CODEX_APP_SERVER_FORCE_CLI='1'; $env:CODEX_APP_SERVER_USE_LOCAL_DAEMON='parent'; $env:CODEX_APP_SERVER_WS_URL='ws://127.0.0.1:1'; $i=New-CodexDesktopStartInfo -DesktopExecutable 'C:\\fixture\\ChatGPT.exe' -WebSocketUrl 'ws://127.0.0.1:8798'; @{exe=$i.FileName;shell=$i.UseShellExecute;endpoint=$i.EnvironmentVariables['CODEX_APP_SERVER_WS_URL'];force=$i.EnvironmentVariables.ContainsKey('CODEX_APP_SERVER_FORCE_CLI');daemon=$i.EnvironmentVariables['CODEX_APP_SERVER_USE_LOCAL_DAEMON'];parentEndpoint=$env:CODEX_APP_SERVER_WS_URL;parentDaemon=$env:CODEX_APP_SERVER_USE_LOCAL_DAEMON}|ConvertTo-Json"));
  assert.equal(value.shell,false);assert.equal(value.endpoint,'ws://127.0.0.1:8798');assert.equal(value.force,false);assert.equal(value.daemon,'1');assert.equal(value.parentEndpoint,'ws://127.0.0.1:1');assert.equal(value.parentDaemon,'parent');
 });
+test('project repair invokes the Desktop worker directly with its own progress path and server generation', (t) => {
+ const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop repair '));
+ const script = path.join(directory, 'Start-CodexShared.ps1');
+ const observed = path.join(directory, 'repair progress.json');
+ const born = '2026-11-29T05:00:00+09:00';
+ t.after(() => {
+  for (const file of [script, observed]) if (fs.existsSync(file)) fs.unlinkSync(file);
+  fs.rmdirSync(directory);
+ });
+ fs.writeFileSync(script, [
+  'param([switch]$NoDialogs,[switch]$NoSound,[string]$RetryStep,[int]$Port,[string]$ProgressPath,',
+  '  [int]$DesktopConnectionStallSeconds,[int]$ReuseOnlyServerProcessId,[string]$ReuseOnlyServerStartedAt)',
+  '$data = @{ step = $RetryStep; port = $Port; pidPin = $ReuseOnlyServerProcessId; born = $ReuseOnlyServerStartedAt;',
+  '  hidden = [bool]$NoDialogs; quiet = [bool]$NoSound; stall = $DesktopConnectionStallSeconds }',
+  '[IO.File]::WriteAllText($ProgressPath,($data | ConvertTo-Json))',
+ ].join('\r\n'));
+ assert.equal(run([
+  `$info=New-CodexDesktopRetryStartInfo (Get-Process -Id $PID).Path ${literal(directory)} 8798 1234 ${literal(born)} ${literal(observed)}`,
+  '$child=[Diagnostics.Process]::Start($info); $child.WaitForExit(); $child.ExitCode',
+ ].join('; ')), '0');
+ assert.deepEqual(JSON.parse(fs.readFileSync(observed, 'utf8')),
+  { step:'Desktop', port:8798, pidPin:1234, born, hidden:true, quiet:true, stall:0 });
+ assert.equal(run(`$state=@{serverProcessId=1234;startedAt=${literal(born)}}; `
+  + `Assert-CodexDesktopReuseIdentity $state 1234 ${literal(born)}; `
+  + `try { Assert-CodexDesktopReuseIdentity $state 1234 '2026-11-29T04:00:00+09:00'; 'unexpected' } catch { 'rejected' }`), 'rejected');
+});
 test('a healthy cold startup is not failed just because thirty seconds elapsed',()=>{
  assert.equal(run('Get-CodexDesktopConnectionDecision -ServerAlive $true -DesktopAlive $true -Connected $false -Cancelled $false -ElapsedSeconds 120'),'pending');
  assert.equal(run('Get-CodexDesktopConnectionDecision -ServerAlive $true -DesktopAlive $true -Connected $true -Cancelled $false -ElapsedSeconds 120'),'ready');
