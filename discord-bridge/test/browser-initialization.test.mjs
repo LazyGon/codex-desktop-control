@@ -72,6 +72,19 @@ test('only the exact built-in browser failure or its bare inventory result quali
     result: { content: [{ type: 'text', text: `Apps: ...\nBrowsers: Error: ${HOST_ERROR}` }] },
   };
   assert.equal(browserHostUnavailable(inventory), true);
+  const jsonInventory = {
+    ...inventory,
+    result: { content: [
+      { type: 'text', text: 'Computer Use documentation' },
+      { type: 'text', text: JSON.stringify({ apps: [], browsers: [],
+        errors: [`Browsers: Error: ${HOST_ERROR}`] }) },
+    ] },
+  };
+  assert.equal(browserHostUnavailable(jsonInventory), true);
+  assert.equal(browserHostUnavailable({ ...jsonInventory, result: { content: [{ type: 'text',
+    text: JSON.stringify({ errors: [`Browsers: Error: ${HOST_ERROR} (different)`] }) }] } }), false);
+  assert.equal(browserHostUnavailable({ ...jsonInventory, result: { content: [{ type: 'text',
+    text: JSON.stringify({ pageText: `Browsers: Error: ${HOST_ERROR}` }) }] } }), false);
   assert.equal(browserHostUnavailable({ ...inventory, arguments: { code: 'nodeRepl.write(pageText)' } }), false);
 });
 

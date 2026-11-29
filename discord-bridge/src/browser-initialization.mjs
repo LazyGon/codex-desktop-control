@@ -34,6 +34,18 @@ function inventoryCall(code) {
   return /^(?:await )?cua\.getState\(\);?$/.test(code ?? '');
 }
 
+function inventoryHostUnavailable(text) {
+  const expected = `Browsers: Error: ${HOST_UNAVAILABLE}`;
+  if (text.split(/\r?\n/).some((line) => line.trim() === expected)) return true;
+  try {
+    const inventory = JSON.parse(text);
+    return inventory !== null && typeof inventory === 'object'
+      && Array.isArray(inventory.errors) && inventory.errors.includes(expected);
+  } catch {
+    return false;
+  }
+}
+
 export function browserHostUnavailable(item) {
   const code = computerUseCode(item);
   if (!code) return false;
@@ -43,11 +55,11 @@ export function browserHostUnavailable(item) {
       && content[0]?.type === 'text' && content[0].text?.trim() === HOST_UNAVAILABLE);
   }
   // A bare inventory call can return the host error as data even if the tool
-  // itself completed. Never scan arbitrary code output or page text for it.
+  // itself completed. Current Computer Use serializes the inventory as JSON;
+  // older results used one plain error line. Never scan arbitrary code output
+  // or page text for it.
   return item.status === 'completed' && inventoryCall(code) && content?.some((entry) => (
-    entry.type === 'text' && entry.text?.split(/\r?\n/).some((line) => (
-      line.trim() === `Browsers: Error: ${HOST_UNAVAILABLE}`
-    ))
+    entry.type === 'text' && typeof entry.text === 'string' && inventoryHostUnavailable(entry.text)
   )) === true;
 }
 
