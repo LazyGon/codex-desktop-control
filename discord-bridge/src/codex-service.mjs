@@ -18,6 +18,7 @@ import { isHighVolumeCodexNotification } from './codex-notification-buffer.mjs';
 import { inspectDesktopClientOwner, inspectDesktopConnections, sharedServerAvailable } from './client-tool-ownership.mjs';
 import { forkOwnTurns } from './session-fork-info.mjs';
 import { turnTimestampMs } from './recent-history.mjs';
+import { DESKTOP_PACKAGE_FAMILY } from './browser-initialization.mjs';
 import { DesktopFirst, DesktopThreadPendingError } from './desktop-first.mjs';
 import { DesktopNavigation } from './desktop-navigation.mjs';
 
