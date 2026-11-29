@@ -47,18 +47,22 @@ internal sealed class SharedLaunchProgressForm : Form
     private DateTime? bridgeWaitStarted;
     private bool closingRequested;
     private bool wasReady;
+    private bool observeOnly;
+    private Process componentStop;
+    private string componentStopResult;
+    private readonly List<Button> stopButtons = new List<Button>();
 
     public int ResultCode { get; private set; }
 
-    public SharedLaunchProgressForm(string launcherRoot, ProcessStartInfo processStartInfo)
+    public SharedLaunchProgressForm(string launcherRoot, ProcessStartInfo processStartInfo, bool observeExisting = false)
     {
         this.launcherRoot = launcherRoot;
         progressDirectory = Path.Combine(launcherRoot, "state");
         bridgeRoot = Path.Combine(Directory.GetParent(launcherRoot.TrimEnd(Path.DirectorySeparatorChar)).FullName, "discord-bridge");
         Directory.CreateDirectory(Path.Combine(launcherRoot, "state"));
         startInfo = processStartInfo;
-        baseArguments = startInfo.Arguments + " -InteractiveWorker -ForceCleanStart -LauncherUiProcessId " +
-            Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
+        observeOnly = observeExisting;
+        baseArguments = startInfo.Arguments + " -InteractiveWorker";
         ResultCode = 0;
 
         Text = "Codex 共有起動状況";
@@ -136,19 +140,36 @@ internal sealed class SharedLaunchProgressForm : Form
         detailBox.Visible = false;
         Controls.Add(detailBox);
 
-        var restartAll = new Button { Text = "全て強制停止して起動", Location = new Point(14, 226), Size = new Size(190, 26) };
-        restartAll.Click += delegate
+        var startAll = new Button { Text = "AppServer＋Desktop 起動", Location = new Point(14, 226), Size = new Size(190, 26) };
+        startAll.Click += delegate
         {
-            if (launcherProcess == null || launcherProcess.HasExited)
+            if ((launcherProcess == null || launcherProcess.HasExited) && componentStop == null)
                 StartOperation("All");
         };
+        Controls.Add(startAll);
+        var restartAll = new Button { Text = "全部再起動", Location = new Point(210, 226), Size = new Size(110, 26) };
+        restartAll.Click += delegate
+        {
+            if ((launcherProcess == null || launcherProcess.HasExited) && componentStop == null)
+                StartOperation("All", true);
+        };
         Controls.Add(restartAll);
+        string[] components = { "Shared", "Desktop", "Bridge" };
+        string[] componentLabels = { "AppServer 強制終了", "Desktop 強制終了", "Bridge 強制終了" };
+        for (int index = 0; index < components.Length; index++)
+        {
+            string component = components[index];
+            var button = new Button { Text = componentLabels[index], Location = new Point(14 + index * 200, 263), Size = new Size(192, 26) };
+            button.Click += delegate { StopComponent(component); };
+            stopButtons.Add(button);
+            Controls.Add(button);
+        }
         var note = new Label();
         note.AutoSize = false;
-        note.Location = new Point(14, 263);
+        note.Location = new Point(14, 300);
         note.Size = new Size(592, 20);
         note.ForeColor = SystemColors.GrayText;
-        note.Text = "既存Launcher・AppServer・Desktop・Discord Bridgeを全て強制停止してから起動します。";
+        note.Text = "Launcherの再起動では稼働中のAppServer・Desktop・Bridgeを停止しません。";
         Controls.Add(note);
 
         timer.Interval = 500;
@@ -160,16 +181,25 @@ internal sealed class SharedLaunchProgressForm : Form
 
     private void BeginLaunch(object sender, EventArgs eventArgs)
     {
+        if (observeOnly)
+        {
+            summaryLabel.Text = "共有 App Server はすでに稼働中です。現在の接続を確認しています。";
+            timer.Start();
+            ObserveStartup(this, EventArgs.Empty);
+            return;
+        }
         StartOperation("All");
     }
 
-    private void StartOperation(string step)
+    private void StartOperation(string step, bool forceClean = false)
     {
         try
         {
             if (launcherProcess != null) launcherProcess.Dispose();
             progressPath = Path.Combine(progressDirectory, "startup-" + Guid.NewGuid().ToString("N") + ".json");
-            startInfo.Arguments = baseArguments + " -RetryStep All -ProgressPath \"" + progressPath + "\"";
+            startInfo.Arguments = baseArguments + (forceClean ? " -ForceCleanStart -LauncherUiProcessId " +
+                Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) : String.Empty) +
+                " -RetryStep All -ProgressPath \"" + progressPath + "\"";
             detailBox.Visible = false;
             detailBox.Text = String.Empty;
             ClientSize = new Size(620, 330);
@@ -182,6 +212,7 @@ internal sealed class SharedLaunchProgressForm : Form
             verifiedTicks = 0;
             bridgeWaitStarted = null;
             completionDisplay.Reset();
+            observeOnly = false;
             elapsed.Restart();
             launcherProcess = Process.Start(startInfo);
             if (launcherProcess == null)
@@ -197,6 +228,7 @@ internal sealed class SharedLaunchProgressForm : Form
 
     private void ObserveStartup(object sender, EventArgs eventArgs)
     {
+        ObserveComponentStop();
         statusGrid.Enabled = launcherProcess == null || launcherProcess.HasExited;
         if (closingRequested)
         {
@@ -216,6 +248,15 @@ internal sealed class SharedLaunchProgressForm : Form
         statusGrid.Rows[0].Cells[1].Value = observation.ServerReady ? "起動済み" : "確認中…";
         statusGrid.Rows[1].Cells[1].Value = observation.DesktopVerified ? "接続済み" : "接続待ち…";
         statusGrid.Rows[2].Cells[1].Value = observation.BridgeStatus;
+
+        if (observeOnly)
+        {
+            summaryLabel.Text = observation.ServerReady ? "共有 App Server は稼働中です。" : "共有 App Server の応答がありません。";
+            summaryLabel.ForeColor = observation.ServerReady ? Color.DarkGreen : Color.DarkRed;
+            progressBar.Style = ProgressBarStyle.Blocks;
+            progressBar.Value = observation.ServerReady ? 100 : 0;
+            return;
+        }
 
         Dictionary<string, object> receipt = ReadProgress(progressPath, launcherProcess.Id);
         string phase = GetString(receipt, "phase");
@@ -303,6 +344,51 @@ internal sealed class SharedLaunchProgressForm : Form
                 "終了コード: " + launcherProcess.ExitCode.ToString(CultureInfo.InvariantCulture) +
                 "。今回の起動結果を取得できないか、共有接続が未完了です。結果ファイル: " + progressPath);
         }
+    }
+
+    private void StopComponent(string component)
+    {
+        if (closingRequested || componentStop != null) return;
+        try
+        {
+            if (launcherProcess != null && !launcherProcess.HasExited)
+                File.WriteAllText(progressPath + ".cancel", "component stop requested");
+            string operation = Guid.NewGuid().ToString();
+            componentStopResult = Path.Combine(launcherRoot, "state", "component-stop-" + operation + ".json");
+            var info = new ProcessStartInfo
+            {
+                FileName = startInfo.FileName,
+                Arguments = "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -File \"" +
+                    Path.Combine(launcherRoot, "Stop-CodexComponent.ps1") + "\" -Force -Component " + component +
+                    " -OperationId " + operation + " -ResultPath \"" + componentStopResult + "\"",
+                WorkingDirectory = launcherRoot, UseShellExecute = false, CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            info.EnvironmentVariables.Remove("PSExecutionPolicyPreference");
+            componentStop = Process.Start(info);
+            if (componentStop == null) throw new InvalidOperationException("終了処理を開始できませんでした。");
+            foreach (Button button in stopButtons) button.Enabled = false;
+            timer.Start();
+        }
+        catch (Exception error) { ShowFailure("終了処理を開始できませんでした。", error.Message); }
+    }
+
+    private void ObserveComponentStop()
+    {
+        if (componentStop == null || !componentStop.HasExited) return;
+        int exitCode = componentStop.ExitCode;
+        componentStop.Dispose();
+        componentStop = null;
+        observeOnly = true;
+        foreach (Button button in stopButtons) button.Enabled = true;
+        try
+        {
+            var result = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                ReadReplaceableStateFile(componentStopResult));
+            if (exitCode != 0 || GetString(result, "phase") != "completed")
+                ShowDetail(GetString(result, "error") + Environment.NewLine + componentStopResult);
+        }
+        catch (Exception error) { ShowDetail(error.Message + Environment.NewLine + componentStopResult); }
     }
 
     private void RequestClose(object sender, FormClosingEventArgs eventArgs)
@@ -557,6 +643,7 @@ internal sealed class SharedLaunchProgressForm : Form
         timer.Dispose();
         if (launcherProcess != null)
             launcherProcess.Dispose();
+        if (componentStop != null) componentStop.Dispose();
     }
 }
 
@@ -666,6 +753,7 @@ internal static class CodexSharedLauncher
                 throw new FileNotFoundException("The launcher script was not found.", scriptPath);
 
             StopOtherLaunchers();
+            bool sharedServerAlreadyReady = SharedLaunchProgressForm.ReadObservation(null).ServerReady;
 
             var startInfo = new ProcessStartInfo
             {
@@ -681,10 +769,9 @@ internal static class CodexSharedLauncher
 
             if (noDialogs)
             {
+                if (sharedServerAlreadyReady) return 0;
                 string backgroundProgress = Path.Combine(launcherRoot, "state", "startup-" + Guid.NewGuid().ToString("N") + ".json");
-                startInfo.Arguments += " -InteractiveWorker -ForceCleanStart -LauncherUiProcessId " +
-                    Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture) +
-                    " -RetryStep All -ProgressPath \"" + backgroundProgress + "\"";
+                startInfo.Arguments += " -InteractiveWorker -RetryStep All -ProgressPath \"" + backgroundProgress + "\"";
                 Process process = Process.Start(startInfo);
                 if (process != null)
                     process.Dispose();
@@ -700,7 +787,7 @@ internal static class CodexSharedLauncher
                     windowOwner.RequestShow();
                     return 0;
                 }
-                using (var progressForm = new SharedLaunchProgressForm(launcherRoot, startInfo))
+                using (var progressForm = new SharedLaunchProgressForm(launcherRoot, startInfo, sharedServerAlreadyReady))
                 {
                     windowOwner.Attach(progressForm);
                     Application.Run(progressForm);

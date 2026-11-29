@@ -103,7 +103,6 @@ internal static class BridgeStatusHarness {
   await closed;
   assert.equal(status(), 'True:False', 'A cached connected flag is insufficient without the real loopback connection.');
 });
-
 test('PowerShell resolver honors all four supported search tiers', context => {
   if (process.platform !== 'win32') {
     context.skip('The shared launcher is Windows-only.');
@@ -170,6 +169,12 @@ test('background shared launcher uses a supported shell without injecting execut
     context.skip('The shared launcher is Windows-only.');
     return;
   }
+  try {
+    if ((await fetch('http://127.0.0.1:8798/readyz', { signal: AbortSignal.timeout(500) })).ok) {
+      context.skip('A live shared server correctly suppresses a second background worker.');
+      return;
+    }
+  } catch { }
 
   const compiler = compilerPath();
   assert.ok(compiler, 'The .NET Framework C# compiler must be available.');
@@ -296,7 +301,7 @@ function compileUiHarness(directory) {
     ' [STAThread] static int Main(string[] args) {',
     '  Application.EnableVisualStyles();',
     '  var info = new ProcessStartInfo(args[0], "-NoProfile -NonInteractive -File " + (char)34 + args[1] + (char)34) { UseShellExecute=false, CreateNoWindow=true };',
-    '  var form = new SharedLaunchProgressForm(args[2], info);',
+    '  var form = new SharedLaunchProgressForm(args[2], info, args[3]=="observe");',
     '  var timer = new Timer { Interval=100 };',
     '  var watch = Stopwatch.StartNew();',
     '  bool requestedClose=false;',
@@ -312,7 +317,7 @@ function compileUiHarness(directory) {
     '   if (args[3]=="hold-close" && grid.Enabled && status=="running (skipped)" && watch.ElapsedMilliseconds>1500 && !requestedClose) { requestedClose=true; form.Close(); return; }',
     '   if (args[3]=="skip" && grid.Enabled && status=="running (skipped)" && watch.ElapsedMilliseconds>3500 && !requestedClose) { requestedClose=true; form.Close(); return; }',
     '   if ((status=="失敗" || status=="running (skipped)") && watch.ElapsedMilliseconds>1500 && initialElapsed==null) { initialElapsed=Convert.ToString(grid.Rows[3].Cells[1].Value); }',
-    '   if ((args[3]=="monitor" && watch.ElapsedMilliseconds>1500) || (watch.ElapsedMilliseconds>(args[3]=="fail" ? 3500 : 18000) && (args[3]!="fail" || grid.Enabled))) {',
+    '   if (((args[3]=="monitor" || args[3]=="observe") && watch.ElapsedMilliseconds>1500) || (watch.ElapsedMilliseconds>(args[3]=="fail" ? 3500 : 18000) && (args[3]!="fail" || grid.Enabled))) {',
     '    requestedClose=true; timer.Stop(); form.Close();',
     '   }',
     '  };',
@@ -326,7 +331,7 @@ function compileUiHarness(directory) {
   return executable;
 }
 
-test('progress window offers one complete restart action and no per-component retry', context => {
+test('progress window keeps start, complete restart, and individual stop actions without row retries', context => {
   if (process.platform !== 'win32') { context.skip('Windows-only UI.'); return; }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-progress-retry-'));
   context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -335,8 +340,10 @@ test('progress window offers one complete restart action and no per-component re
   const result = JSON.parse(execFileSync(harness, [windowsPowerShell(), path.join(launcher, 'Start-CodexShared.ps1'), launcher, 'fail'], { encoding: 'utf8', timeout: 25000 }));
   assert.equal(result.result, 1);
   assert.equal(result.columns, 2);
-  assert.ok(result.buttons.includes('全て強制停止して起動'));
-  assert.equal(result.buttons.some(label => /再試行|強制終了/.test(label)), false);
+  for (const label of ['AppServer＋Desktop 起動', '全部再起動', 'AppServer 強制終了', 'Desktop 強制終了', 'Bridge 強制終了']) {
+    assert.ok(result.buttons.includes(label), `Missing button: ${label}`);
+  }
+  assert.equal(result.buttons.some(label => /再試行/.test(label)), false);
   assert.match(result.details, /fixture connection failure/);
   assert.equal(result.enabled, true);
   assert.equal(result.autoClosed, false);
@@ -453,33 +460,14 @@ server.listen(0,'127.0.0.1',()=>fs.writeFileSync(process.argv[2],JSON.stringify(
   assert.deepEqual(fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim().split(/\r?\n/), ['All']);
 });
 
-test('a second launcher terminates the old launcher and starts exactly one new worker', async context => {
+test('another launcher observes an existing shared server without starting a worker', context => {
   if (process.platform !== 'win32') { context.skip('Windows-only UI.'); return; }
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-progress-single-'));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-progress-observe-'));
+  context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const launcher = startupFixture(directory, 'fail');
-  const executable = path.join(launcher, 'CodexSharedLauncher.exe');
-  compile(compilerPath(), executable, [sourcePath], null, 'winexe');
-  const first = spawn(executable, [], { stdio: 'ignore' });
-  const finished = new Promise(resolve => first.once('exit', resolve));
-  context.after(async () => {
-    if (first.exitCode == null) {
-      const script = `$p=Get-Process -Id ${first.pid}; if ($p.Path -ne '${executable.replaceAll("'", "''")}') { throw 'Wrong fixture identity.' }; [void]$p.CloseMainWindow()`;
-      execFileSync(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')]);
-      await finished;
-    }
-    fs.rmSync(directory, { recursive: true, force: true });
-  });
-  await waitForFile(path.join(launcher, 'requests.txt'), 10000);
-  const second = spawnSync(executable, ['--no-dialogs'], { encoding: 'utf8', timeout: 10000 });
-  assert.equal(second.status, 0, second.stderr);
-  await finished;
-  await waitForFile(path.join(launcher, 'requests.txt'), 10000);
-  const deadline = Date.now() + 10000;
-  let requests = [];
-  while (Date.now() < deadline) {
-    requests = fs.readFileSync(path.join(launcher, 'requests.txt'), 'utf8').trim().split(/\r?\n/);
-    if (requests.length >= 2) break;
-    await new Promise(resolve => setTimeout(resolve, 50));
-  }
-  assert.deepEqual(requests, ['All', 'All']);
+  const harness = compileUiHarness(directory);
+  const result = JSON.parse(execFileSync(harness, [windowsPowerShell(), path.join(launcher, 'Start-CodexShared.ps1'), launcher, 'observe'], { encoding: 'utf8', timeout: 10000 }));
+  assert.equal(result.result, 0);
+  assert.equal(fs.existsSync(path.join(launcher, 'requests.txt')), false);
+  assert.ok(result.buttons.includes('全部再起動'));
 });

@@ -3,7 +3,7 @@
 本書のdocs/・state/・control/参照は、Codex homeのinstructions/host-operations.mdで確認した対象PCの正準Control root基準。
 
 ## 必須境界
-正準endpointは固定loopback `ws://127.0.0.1:8798`。Launcher起動時は同じControl rootの旧Launcher・共有AppServer・Desktop・Discord Bridgeを実process種別から全停止し、一式を一回起動する。`launcher/state/current.json`、旧owner、世代、保存PIDを通常の停止・起動・接続判断に使わない。対象選定前は既存list/catchupを優先する。既存validateSharedRuntime/connectCanonicalを使い、対象thread/最新turnを明示、元workspace/model/approval/sandbox/停止とUNKNOWN無再送を守る。別AppServerやlistener外部公開をしない。control保守でProduct repoを変更しない。
+正準endpointは固定loopback `ws://127.0.0.1:8798`。Launcherの多重起動時は同じControl rootの旧Launcherだけを終了し、8798が応答中ならAppServer・Desktop・Discord Bridgeを停止せず現在状態を表示する。全停止と一式起動はUIの明示的な「全部再起動」だけで行い、個別の強制停止ボタンも保持する。`launcher/state/current.json`、旧owner、世代、保存PIDを通常の停止・起動・接続判断に使わない。対象選定前は既存list/catchupを優先する。既存validateSharedRuntime/connectCanonicalを使い、対象thread/最新turnを明示、元workspace/model/approval/sandbox/停止とUNKNOWN無再送を守る。別AppServerやlistener外部公開をしない。control保守でProduct repoを変更しない。
 Discord秘密はDPAPI保護し引数/ログ/source/JSONへ残さず、guild/user allowlistとraw shell禁止を保つ。Bridge停止は正常停止経路。Desktop不在は正準generationと実不在を確認したsupported操作だけ許容し、Desktop所有toolにはDesktopが必要。launcherのoperator用強制停止を更新適用や不明停止の迂回に使わない。
 
 ## TypeSafe

@@ -14,8 +14,11 @@ between attempts and stopping after ten consecutive failed starts. A Bridge that
 remains alive for one minute resets that consecutive-failure count. A graceful
 zero exit is never restarted. The existing Scheduled Task failure policy remains
 the final fallback if the host itself exits nonzero.
-The launcher force-stops the prior suite and starts one Desktop/app-server/Bridge
-suite on the fixed loopback endpoint. It does not reuse a saved runtime owner.
+Opening another launcher replaces only the prior launcher. If the fixed endpoint
+already responds, the launcher observes the running Desktop/app-server/Bridge
+without stopping it. The explicit **全部再起動** action force-stops and starts the
+suite; **AppServer＋Desktop 起動** starts that pair, and individual component stop
+actions remain available. No action selects a saved runtime owner.
 
 Use the Start menu folder **Codex Remote** for manual start, status, or graceful
 stop. The bridge prevents duplicate instances with `data\bridge.lock`.
