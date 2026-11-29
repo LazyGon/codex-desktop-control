@@ -206,6 +206,7 @@ export class DeliveryOutbox {
       || ['pending', 'delivering'].includes(entry.callback.state)) {
       this.#work.set(entry.requestId, {
         requestId: entry.requestId,
+        threadId: entry.threadId,
         state: entry.state,
         callbackState: entry.callback.state,
         createdAt: entry.createdAt,
@@ -228,6 +229,14 @@ export class DeliveryOutbox {
       })
       .filter((entry) => (!states || states.includes(entry.state))
         && (!callbackStates || callbackStates.includes(entry.callback.state)));
+  }
+
+  hasQueuedForThread(threadId) {
+    if (!threadId) return false;
+    for (const entry of this.#workIndex().values()) {
+      if (entry.threadId === threadId && entry.state === 'queued') return true;
+    }
+    return false;
   }
 
   workSummary() {

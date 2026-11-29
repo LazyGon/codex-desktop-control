@@ -50,7 +50,7 @@ import {
   truncate,
 } from './util.mjs';
 import { commandPayload } from './commands.mjs';
-import { interactionOwned, selectedTask, taskIdFromTopic } from './task-routing.mjs';
+import { boundChannelThreadId, interactionOwned, selectedTask, taskIdFromTopic } from './task-routing.mjs';
 import {
   CONTROL_PANEL_MARKER,
   controlPanelPayload,
@@ -778,7 +778,7 @@ export class DiscordController {
       outbox: this.deliveryOutbox,
       codex,
       staleReason: (entry) => {
-        const binding = this.stateStore.binding(entry.threadId);
+        const binding = stateBindingSummary(this.stateStore, entry.threadId);
         if (!binding) return 'The target task binding no longer exists.';
         if (binding.archived) return 'The target task is archived.';
         if (this.#isBindingHidden(binding)) return 'The target task is hidden.';
@@ -881,6 +881,13 @@ export class DiscordController {
       if (!this.stopping && message.method === 'item/completed') {
         try { this.browserInitialization.observe(message.params); }
         catch { this.#log('browser-init-observation-failed', { threadId: message.params?.threadId }); }
+      }
+      if (message.method === 'thread/status/changed'
+        && ['idle', 'active', 'systemError'].includes(message.params?.status?.type)
+        && this.deliveryOutbox.hasQueuedForThread(message.params?.threadId)) {
+        // Readiness evidence is checked by prepareDelivery. The notification
+        // only wakes the queue, independently of Discord transcript rendering.
+        void this.deliveryWorker.request('task-loaded');
       }
       if (isControllerCodexNotification(message)) {
         this.#queueCodexNotification(message, eventSequence);
@@ -1239,6 +1246,7 @@ export class DiscordController {
   }
 
   async #handleInteraction(interaction) {
+    const receivedAt = Date.now();
     // This check must precede autocomplete, authorization rejection, and all ACKs.
     // Never send an error response for an event belonging to another PC.
     try {
@@ -1268,6 +1276,22 @@ export class DiscordController {
         return;
       }
       if (interaction.isButton()) {
+        if (['cx:files:linked', 'cx:copy:card'].includes(interaction.customId)) {
+          const ackStartedAt = Date.now();
+          try {
+            await interaction.deferReply({ ephemeral: true });
+          } catch (error) {
+            this.#log('card-ack-failed', {
+              customId: interaction.customId, channelId: interaction.channelId, messageId: interaction.message?.id,
+              interactionId: interaction.id, code: error.code ?? error.cause?.code ?? null,
+              gatewayAgeMs: Number.isFinite(interaction.createdTimestamp) ? receivedAt - interaction.createdTimestamp : null,
+              localWaitMs: ackStartedAt - receivedAt, discordWaitMs: Date.now() - ackStartedAt,
+            });
+            // A failed initial response can have reached Discord. Never submit
+            // a second callback for the same interaction.
+            return;
+          }
+        }
         await this.#handleButton(interaction);
         return;
       }
@@ -1389,19 +1413,18 @@ export class DiscordController {
       return;
     }
     if (!this.config.plainMessageInputEnabled || message.author.bot || message.webhookId) return;
-    let binding = this.stateStore.bindingByChannel(message.channelId);
+    let threadId = boundChannelThreadId(this.stateStore, message.channelId);
     let channel = null;
     let project = null;
-    if (!binding) {
+    if (!threadId) {
       channel = message.channel ?? await this.client.channels.fetch(message.channelId).catch(() => null);
       project = this.#managedProjectForChannel(channel);
       if (!project) return;
       // An existing task channel is not a request to create a replacement task.
       if (this.config.multiPcEnabled && taskIdFromTopic(channel)) return;
     }
-    if (this.config.multiPcEnabled && binding && !await this.codex.hasLocalThread(binding.threadId)) return;
-    const canExecuteTask = binding && this.#hasMessageExecutionPermission(message);
-    const canCreateTask = !binding && this.#isAuthorizedUser(message.author.id);
+    const canExecuteTask = threadId && this.#hasMessageExecutionPermission(message);
+    const canCreateTask = !threadId && this.#isAuthorizedUser(message.author.id);
     if (!canExecuteTask && !canCreateTask) {
       this.#log('unauthorized-message', {
         guildId: message.guildId,
@@ -1430,15 +1453,15 @@ export class DiscordController {
     let reservation = null;
     let outboxOwnsPendingReaction = false;
     try {
-      if (!binding) binding = await this.#ensureTaskBinding(channel, project);
-      if (!binding) throw new Error('Discord channel could not be bound to the new Codex task.');
+      if (!threadId) threadId = (await this.#ensureTaskBinding(channel, project))?.threadId;
+      if (!threadId) throw new Error('Discord channel could not be bound to the new Codex task.');
       const preparedAttachments = await this.#prepareAttachments(
         attachments,
-        binding.threadId,
+        threadId,
         message.id,
       );
       reservation = this.#reserveUserInput(
-        binding.threadId,
+        threadId,
         prompt,
         `Discord: ${message.author.tag}`,
         {
@@ -1450,7 +1473,7 @@ export class DiscordController {
       );
       this.deliveryOutbox.enqueue({
         requestId,
-        threadId: binding.threadId,
+        threadId,
         prompt,
         attachments: preparedAttachments,
         source: {
@@ -1470,7 +1493,7 @@ export class DiscordController {
         requestId,
         messageId: message.id,
         channelId: message.channelId,
-        threadId: binding.threadId,
+        threadId,
         userId: message.author.id,
         state: 'queued',
         attachments: preparedAttachments.map((attachment) => attachment.kind),
@@ -1730,8 +1753,7 @@ export class DiscordController {
   }
 
   #authorized(interaction) {
-    const taskBinding = this.stateStore.bindingByChannel?.(interaction.channelId) ?? null;
-    const hasTaskPermission = Boolean(taskBinding)
+    const hasTaskPermission = Boolean(boundChannelThreadId(this.stateStore, interaction.channelId))
       && this.#hasDiscordExecutionPermission(interaction.memberPermissions);
     const allowed = interaction.guildId === this.config.guildId
       && (this.#isAuthorizedUser(interaction.user.id) || hasTaskPermission);
@@ -2534,7 +2556,6 @@ export class DiscordController {
 
   async #showLinkedFilePicker(interaction) {
     const startedAt = Date.now();
-    await interaction.deferReply({ ephemeral: true });
     this.#log('linked-file-picker-requested', {
       interactionId: interaction.id ?? null,
       channelId: interaction.channelId,
@@ -2589,7 +2610,6 @@ export class DiscordController {
 
   async #copyCardText(interaction) {
     const startedAt = Date.now();
-    await interaction.deferReply({ ephemeral: true });
     const message = interaction.message;
     const binding = this.stateStore.bindingByChannel(interaction.channelId);
     if (!binding) throw new Error('このメッセージはCodexタスクチャンネルにありません。');
@@ -3030,7 +3050,6 @@ export class DiscordController {
   }
 
   async #handleCommand(interaction) {
-    await this.infrastructureReady;
     const subcommand = interaction.options.getSubcommand();
     const subcommandGroup = interaction.options.getSubcommandGroup(false);
     this.#log('command', {
@@ -3365,7 +3384,6 @@ export class DiscordController {
   }
 
   async #handleFilesCommand(interaction) {
-    await this.infrastructureReady;
     await interaction.deferReply({ ephemeral: true });
     const threadId = this.#resolveThreadId(interaction);
     await this.#startFileBrowser(interaction, threadId);
@@ -4312,20 +4330,23 @@ export class DiscordController {
     let initialPanelLayoutRefreshPending = true;
     let pollPending = false;
     const run = () => {
-      if (this.stopping || !this.codex.connected || pollPending) return;
-      this.#queueDeletedTaskMirrors();
+      if (this.stopping || !this.codex.connected) return;
       if (this.codex.subscriptionRestoreInProgress) {
         this.taskSyncAfterSubscriptionRestore = true;
         this.#log('task-sync-deferred-for-subscription-restore', { reason: 'poll' });
         return;
       }
+      void this.deliveryWorker.request('task-sync-poll');
+      if (pollPending) return;
+      this.#queueDeletedTaskMirrors();
       pollPending = true;
-      this.codex.restoreChangedSubscriptions().then(() => (
-        this.deliveryWorker.request('task-sync-poll')
-      )).then(async () => {
+      this.codex.restoreChangedSubscriptions().then(async () => {
         if (this.stopping) return;
         this.browserInitializationPromise = Promise.resolve(this.codex.reconcileDesktopThreads?.())
-          .then(() => this.browserInitialization.run());
+          .then(() => {
+            if (this.deliveryOutbox.workSummary().queued) void this.deliveryWorker.request('desktop-load-poll');
+            return this.browserInitialization.run();
+          });
         try { await this.browserInitializationPromise; }
         finally { this.browserInitializationPromise = null; }
       }).then(() => {

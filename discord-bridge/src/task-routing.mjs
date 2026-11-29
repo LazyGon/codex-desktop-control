@@ -3,16 +3,22 @@ export function taskIdFromTopic(channel) {
   return String(channel?.topic ?? '').match(/(?:^|\n)Codex task:\s*([^\s]+)/)?.[1] ?? null;
 }
 
+export function boundChannelThreadId(stateStore, channelId) {
+  if (typeof stateStore.threadIdByChannel === 'function') return stateStore.threadIdByChannel(channelId);
+  return stateStore.bindingByChannel?.(channelId)?.threadId ?? null;
+}
+
 export function localChannelOwned(stateStore, channelId, channel = null) {
-  if (stateStore.bindingByChannel?.(channelId)) return true;
-  const state = stateStore.snapshot();
-  const infrastructure = state.infrastructure ?? {};
+  if (boundChannelThreadId(stateStore, channelId)) return true;
+  const state = typeof stateStore.infrastructure === 'function' ? null : stateStore.snapshot();
+  const infrastructure = stateStore.infrastructure?.() ?? state?.infrastructure ?? {};
   if (['controlChannelId', 'syncChannelId', 'alertsChannelId', 'completionsChannelId',
     'transferTextChannelId'].some((key) => infrastructure[key] === channelId)) return true;
   const categoryId = channel?.parentId;
   if (!categoryId) return false;
   return [infrastructure.controlCategoryId, ...(infrastructure.archiveCategoryIds ?? []),
-    ...Object.values(state.projectCategories ?? {}).flatMap((project) => project.categoryIds ?? [])]
+    ...(stateStore.projectCategories?.() ?? Object.values(state?.projectCategories ?? {}))
+      .flatMap((project) => project.categoryIds ?? [])]
     .includes(categoryId);
 }
 
@@ -30,6 +36,7 @@ export async function interactionOwned({ interaction, config, stateStore, codex,
   const command = interaction.commandName;
   if (!['codex', 'codex-files'].includes(command) && !customId.startsWith('cx:')) return false;
   const parts = customId.split(':');
+  const channelThreadId = boundChannelThreadId(stateStore, interaction.channelId);
   let threadId = null;
   if (interaction.isAutocomplete?.() && interaction.options.getFocused(true).name === 'task') {
     // The focused value is a search query, not an exact task ID yet.
@@ -49,14 +56,23 @@ export async function interactionOwned({ interaction, config, stateStore, codex,
     if (parts[1] === 'aq' && session?.channelId !== interaction.channelId) return false;
     const sessionScoped = ['projects', 'compose', 'goal', 'review', 'confirm', 'interrupt', 'req', 'q', 'input', 'aq'].includes(parts[1])
       || (parts[1] === 'files' && ['browse', 'linkedpick', 'nav', 'linkednav'].includes(parts[2]));
-    if (sessionScoped && !session) return false;
-    threadId ??= session?.threadId ?? session?.request?.params?.threadId ?? null;
-    if (sessionScoped && !threadId) return true;
+    if (sessionScoped) {
+      if (!session) return false;
+      if (parts[1] === 'files') {
+        // A file session can originate in a control channel, but remains tied
+        // to the task's registered Discord mirror for the duration of the session.
+        return !session.channelId
+          || boundChannelThreadId(stateStore, session.channelId) === session.threadId;
+      }
+      return true;
+    }
   }
-  threadId ??= stateStore.bindingByChannel?.(interaction.channelId)?.threadId
-    ?? taskIdFromTopic(interaction.channel);
+  if (channelThreadId && (!threadId || threadId === channelThreadId)) return true;
+  if (customId === 'cx:files:linked' || customId === 'cx:copy:card') return false;
+  if (!threadId && !localChannelOwned(stateStore, interaction.channelId, interaction.channel)) return false;
+  threadId ??= taskIdFromTopic(interaction.channel);
   if (threadId) {
     try { return await codex.hasLocalThread(threadId); } catch { return false; }
   }
-  return localChannelOwned(stateStore, interaction.channelId, interaction.channel);
+  return true;
 }

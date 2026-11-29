@@ -206,11 +206,16 @@ export class StateStore {
     }]));
   }
 
-  bindingByChannel(channelId) {
+  threadIdByChannel(channelId) {
     if (typeof channelId !== 'string' || !channelId) return null;
     const entry = Object.entries(this.value.bindings)
       .find(([, binding]) => binding.channelId && binding.channelId === channelId);
-    return entry ? { threadId: entry[0], ...deepClone(entry[1]) } : null;
+    return entry?.[0] ?? null;
+  }
+
+  bindingByChannel(channelId) {
+    const threadId = this.threadIdByChannel(channelId);
+    return threadId ? this.binding(threadId) : null;
   }
 
   bindings({ includeHidden = false } = {}) {

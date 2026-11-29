@@ -645,6 +645,10 @@ test('Bridge waits for a verified live Desktop connection before connecting or r
       if (request.method === 'thread/turns/list') {
         result = { data: [{ id: 'active-turn', status: 'inProgress', items: [] }] };
       }
+      if (request.method === 'thread/read') {
+        assert.equal(request.params.includeTurns, false);
+        result = { thread: { id: request.params.threadId, status: { type: 'notLoaded' } } };
+      }
       if (request.method === 'thread/resume') {
         result = { thread: { id: request.params.threadId, status: { type: 'active' } } };
       }
@@ -658,6 +662,9 @@ test('Bridge waits for a verified live Desktop connection before connecting or r
     inspectDesktopOwner: () => owner,
     logDir: directory,
   });
+  context.mock.method(service, 'browserInitializationGeneration', () => (
+    owner.state === 'present' ? owner.generation : null
+  ));
   context.after(async () => {
     await service.stop();
     await new Promise((resolve) => server.close(resolve));
@@ -676,9 +683,9 @@ test('Bridge waits for a verified live Desktop connection before connecting or r
 
   owner = { state: 'present', generation: url };
   const [outcome] = await restored;
-  assert.deepEqual(calls.filter(([connection]) => connection === 1).map(([, method]) => method), [
-    'initialize', 'thread/turns/list',
-  ]);
+  const firstConnectionMethods = calls.filter(([connection]) => connection === 1).map(([, method]) => method);
+  assert.ok(firstConnectionMethods.includes('thread/read'));
+  assert.ok(!firstConnectionMethods.includes('thread/resume'));
   assert.equal(outcome.restored, 0);
   assert.equal(service.status().desktopWaitReason, null);
 });

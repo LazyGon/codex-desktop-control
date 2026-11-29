@@ -121,15 +121,53 @@ test('unknown opaque modal/session never steals the owner reply, even in a local
     pendingActions: new Map([['other-pc-session', { threadId: 'thread-A' }]]) }), true);
 });
 
-test('indeterminate membership and wrong guild are silent without ACK or task mutation', async (context) => {
+test('indeterminate unbound membership and wrong guild are silent without ACK or task mutation', async (context) => {
   const a = fixture(context, 'A', 'thread-A');
   a.codex.hasLocalThread = async () => { throw new Error('disconnected'); };
-  const event = interaction('task-A');
+  const event = interaction('control-A', 'unbound-thread');
   a.client.emit('interactionCreate', event);
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.deepEqual(event.replies, []);
   const foreignGuild = { ...interaction('task-A'), guildId: 'other' };
   assert.equal(await interactionOwned({ ...a, interaction: foreignGuild }), false);
+});
+
+test('registered task channels route promptly even when both PCs have the same task ID', async (context) => {
+  const a = fixture(context, 'A', 'copied-thread');
+  const b = fixture(context, 'B', 'copied-thread');
+  const click = (customId) => ({
+    ...interaction('task-A'),
+    commandName: undefined,
+    channel: { topic: 'Codex task: copied-thread', parentId: 'category-A' },
+    customId,
+    message: { id: 'card', embeds: [{ description: 'Saved card text' }] },
+    isChatInputCommand: () => false,
+    isButton: () => true,
+    deferReply: async function (payload) { this.deferred = payload.ephemeral; },
+    editReply: async function (payload) { this.replies.push(payload); },
+  });
+  const copied = click('cx:copy:card');
+  const peer = click('cx:copy:card');
+  a.client.emit('interactionCreate', copied);
+  b.client.emit('interactionCreate', peer);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(copied.deferred, true);
+  assert.match(copied.replies[0].content, /Saved card text/);
+  assert.equal(peer.deferred, undefined);
+  assert.deepEqual(peer.replies, []);
+  assert.deepEqual(a.reads, []);
+  assert.deepEqual(b.reads, []);
+
+  const expired = click('cx:files:linked');
+  let ackAttempts = 0;
+  expired.deferReply = async () => {
+    ackAttempts += 1;
+    throw Object.assign(new Error('Unknown interaction'), { code: 10062 });
+  };
+  a.client.emit('interactionCreate', expired);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ackAttempts, 1);
+  assert.deepEqual(expired.replies, []);
 });
 
 test('foreign topic in an unbound locally managed category is not replaced by a new task', async (context) => {

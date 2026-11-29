@@ -18,10 +18,14 @@ AppServer. There is no parent, leader election, lease, or exclusion channel.
   `ChatGPT [FriendlyPC]` remains separate. Long project names are shortened
   with `…`. Stored category IDs are reused and their names are refreshed on
   Bridge startup.
-- Task commands, task panels, and modals check local task membership with a
-  bounded, read-only `thread/read` before any reply/defer/autocomplete. A foreign
-  or indeterminate target is silently ignored. The original task settings and
-  approval boundaries are not changed by this check.
+- A registered task channel routes operations on its own task through the
+  Bridge's saved channel binding. Private component sessions route through
+  the Bridge that created them. Discord can acknowledge these requests before
+  doing App Server work. Ordinary messages enter the durable local queue;
+  the delivery worker checks the exact current task and turn before sending.
+- An explicit task target without that channel or session binding still uses
+  a bounded `thread/read` for routing. Foreign routes and unresolved
+  ownership are ignored.
 - New task creation still occurs only on the first ordinary message in an
   unbound text channel in a **locally registered project category**. A foreign
   task ID already present in its topic never creates a replacement task.

@@ -31,6 +31,14 @@ name's `🟢`/`⚫` prefix has not yet cleared Discord's rename limit. New-task
 transcript backfill is serialized in the background and no longer blocks task
 discovery or status reconciliation for other channels.
 
+For a registered task channel, the Bridge routes to the local task binding
+without waiting for the App Server. Card copy and linked-file controls send
+their initial Discord response before looking up card text or files. A
+`card-ack-failed` event records event age, local delay, and Discord callback
+time without storing the interaction token. Ordinary messages show ⏳ while
+queued. A task load notification wakes the queue immediately, and the worker
+still checks the Desktop load evidence and current turn before sending.
+
 ## Phone workflow
 
 1. Run `/codex status` in `codex-remote`.

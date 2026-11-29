@@ -3088,7 +3088,7 @@ test('task panel completion-report selection persists the task setting', async (
   assert.equal(binding.lastNotifiedCompletedTurnId, 'turn-missed');
 });
 
-test('Discord-permitted non-operator messages in bound task channels are delivered once', async (context) => {
+test('a bound Discord message is acknowledged and journaled before the task loads, then delivered once', { timeout: 10_000 }, async (context) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-discord-controller-'));
   context.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   const inlineImagePath = path.join(directory, 'inline-preview.png');
@@ -3102,10 +3102,21 @@ test('Discord-permitted non-operator messages in bound task channels are deliver
   const codex = new EventEmitter();
   codex.connected = true;
   codex.subscriptionRestoreInProgress = false;
+  codex.hasLocalThread = async (threadId) => {
+    assert.equal(threadId, 'other-thread');
+    return true;
+  };
   let delivered = null;
   let resolveDelivery;
   const delivery = new Promise((resolve) => { resolveDelivery = resolve; });
-  codex.prepareDelivery = async () => ({ mode: 'steer', expectedTurnId: 'turn-1' });
+  let ready = false;
+  let signalPreparation;
+  const preparationStarted = new Promise((resolve) => { signalPreparation = resolve; });
+  codex.prepareDelivery = async () => {
+    signalPreparation();
+    if (!ready) throw Object.assign(new Error('Desktop still loading'), { code: 'DESKTOP_THREAD_PENDING' });
+    return { mode: 'steer', expectedTurnId: 'turn-1' };
+  };
   codex.executePreparedDelivery = async (
     threadId,
     prompt,
@@ -3212,12 +3223,14 @@ test('Discord-permitted non-operator messages in bound task channels are deliver
     },
   };
   client.channels = { fetch: async () => channel };
+  const deliveryOutbox = new DeliveryOutbox(path.join(directory, 'delivery-outbox'));
   const controller = new DiscordController({
     client,
     codex,
     stateStore,
     config: {
       plainMessageInputEnabled: true,
+      multiPcEnabled: true,
       guildId: 'guild-1',
       authorizedUserIds: ['user-1'],
       fileShareEnabled: true,
@@ -3226,7 +3239,7 @@ test('Discord-permitted non-operator messages in bound task channels are deliver
     },
     logDir: directory,
     incomingAttachmentStore,
-    deliveryOutbox: new DeliveryOutbox(path.join(directory, 'delivery-outbox')),
+    deliveryOutbox,
   });
   controller.attach();
 
@@ -3278,6 +3291,13 @@ test('Discord-permitted non-operator messages in bound task channels are deliver
   client.emit('messageCreate', originalMessage);
 
   await pendingReactionStarted;
+  await preparationStarted;
+  assert.equal(deliveryOutbox.get('discord-message:guild-1:task-channel:message-1')?.state, 'queued');
+  assert.equal(delivered, null);
+  ready = true;
+  codex.emit('notification', {
+    method: 'thread/status/changed', params: { threadId: 'thread-1', status: { type: 'idle' } },
+  });
   const deliveredBeforeReaction = await Promise.race([
     delivery.then(() => true),
     new Promise((resolve) => setTimeout(() => resolve(false), 100)),
@@ -4684,13 +4704,9 @@ test('task file UI browses project entries and resolves assistant-linked files o
       },
     },
   };
-  let linkedPickerOrder = null;
   const stateStore = {
     binding: (threadId) => threadId === binding.threadId ? structuredClone(binding) : null,
-    bindingByChannel: (channelId) => {
-      linkedPickerOrder?.push('binding');
-      return channelId === binding.channelId ? structuredClone(binding) : null;
-    },
+    bindingByChannel: (channelId) => channelId === binding.channelId ? structuredClone(binding) : null,
     projectCategories: () => [{ path: project }, { path: siblingProject }],
   };
   const controller = new DiscordController({
@@ -4699,6 +4715,7 @@ test('task file UI browses project entries and resolves assistant-linked files o
     stateStore,
     config: {
       fileShareEnabled: true,
+      multiPcEnabled: true,
       fileShareChunkBytes: 10_000,
       fileShareMaxBytes: 100_000,
       fileShareAttachmentsPerMessage: 2,
@@ -4817,17 +4834,11 @@ test('task file UI browses project entries and resolves assistant-linked files o
     id: 'assistant-card',
     embeds: [],
   });
-  linkedPickerOrder = [];
-  linked.deferReply = async function deferReply() {
-    linkedPickerOrder.push('defer');
-    this.deferred = true;
-  };
   client.emit('interactionCreate', linked);
   for (let attempt = 0; attempt < 100 && !linked.lastReply; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 5));
   }
-  assert.deepEqual(linkedPickerOrder.slice(0, 2), ['binding', 'defer']);
-  linkedPickerOrder = null;
+  assert.deepEqual(linked.deferReplyOptions, { ephemeral: true });
   const linkedOptions = linked.lastReply.components[0].toJSON().components[0].options;
   assert.equal(linkedOptions[0].label, 'cross-project');
   assert.equal(linkedOptions[0].emoji.name, '📄');
